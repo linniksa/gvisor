@@ -117,6 +117,9 @@ func TestOptionsConfigKey(t *testing.T) {
 		"NVProxyCaps":           func(opt *Options) { opt.NVProxyCaps = ^opt.NVProxyCaps },
 		"TPUProxy":              func(opt *Options) { opt.TPUProxy = !opt.TPUProxy },
 		"RDMAProxy":             func(opt *Options) { opt.RDMAProxy = !opt.RDMAProxy },
+		"AMDProxy":              func(opt *Options) { opt.AMDProxy = !opt.AMDProxy },
+		"AMDProxyCaps":          func(opt *Options) { opt.AMDProxyCaps = ^opt.AMDProxyCaps },
+		"AMDProxyUserQ":         func(opt *Options) { opt.AMDProxyUserQ = !opt.AMDProxyUserQ },
 		"CgoEnabled":            func(opt *Options) { opt.CgoEnabled = !opt.CgoEnabled },
 		"PluginNetwork":         func(opt *Options) { opt.PluginNetwork = !opt.PluginNetwork },
 		"VendorSyscalls": func(opt *Options) {

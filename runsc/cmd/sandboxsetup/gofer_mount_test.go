@@ -112,7 +112,7 @@ func TestShouldExposeDevice(t *testing.T) {
 		{"/dev/vfio//0", false},
 		{"/dev/infiniband/uverbs/../../sda", false},
 	} {
-		if got := ShouldExposeDevice(tc.path, true, true, true); got != tc.want {
+		if got := ShouldExposeDevice(tc.path, true, true, true, false); got != tc.want {
 			t.Errorf("ShouldExposeDevice(%q) = %t, want %t", tc.path, got, tc.want)
 		}
 	}

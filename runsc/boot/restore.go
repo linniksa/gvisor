@@ -932,6 +932,13 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		}
 	}()
 
+	// amdproxy FDs and the AMD GPU topology in sysfs can not be
+	// checkpointed; reject the save upfront rather than after pausing the
+	// sandbox.
+	if l.root.amdproxyDevInfo != nil || l.amdHostSettings != nil {
+		return fmt.Errorf("checkpointing a sandbox with amdproxy enabled is not supported")
+	}
+
 	hostFS, err := l.hostFSAccessForSave()
 	if err != nil {
 		return err

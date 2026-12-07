@@ -8,6 +8,7 @@ package(
 go_library(
     name = "specutils",
     srcs = [
+        "amd.go",
         "cri.go",
         "fs.go",
         "gofer_conf.go",
@@ -23,12 +24,14 @@ go_library(
     importpath = "gvisor.dev/gvisor/runsc/specutils",
     visibility = ["//:sandbox"],
     deps = [
+        "//pkg/abi/amdgpu",
         "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
         "//pkg/cleanup",
         "//pkg/fsutil",
         "//pkg/log",
         "//pkg/rdma",
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/kernel/auth",
         "//runsc/config",
@@ -46,6 +49,7 @@ go_test(
     name = "specutils_test",
     size = "small",
     srcs = [
+        "amd_test.go",
         "gofer_conf_test.go",
         "mountpoint_unsafe_test.go",
         "regular_file_test.go",
@@ -53,6 +57,7 @@ go_test(
     ],
     embed = [":specutils"],
     deps = [
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//runsc/config",
         "//runsc/flag",

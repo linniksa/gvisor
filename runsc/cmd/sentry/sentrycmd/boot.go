@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/ring0"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -718,6 +719,20 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("RDMA snapshot loaded")
 	}
 
+	var amdHostSettings *amdconf.HostSettings
+	if specutils.AMDProxyEnabled(spec, conf) {
+		// Load the AMD GPU host settings serialized by the chroot stage.
+		var err error
+		amdHostSettings, err = amdconf.LoadHostSettings(amdconf.SnapshotPath)
+		if err != nil {
+			util.Fatalf("loading AMD GPU host settings: %v", err)
+		}
+		if amdHostSettings == nil {
+			util.Fatalf("loading AMD GPU host settings: %q not found; amdproxy requires the sandbox chroot to be set up", amdconf.SnapshotPath)
+		}
+		timer.Reached("AMD GPU host settings loaded")
+	}
+
 	// Create the loader.
 	bootArgs := boot.Args{
 		ID:                  f.Arg(0),
@@ -743,6 +758,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		TotalHostMem:        b.totalHostMem,
 		UserLogFD:           b.userLogFD,
 		RDMASysfs:           rdmaSnap,
+		AMDHostSettings:     amdHostSettings,
 		ProductName:         b.productName,
 		PodInitConfigFD:     b.podInitConfigFD,
 		SinkFDs:             b.sinkFDs.GetArray(),

@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/tpu"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
@@ -187,6 +188,10 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
 		return fmt.Errorf("error configuring chroot for RDMA sysfs: %w", err)
 	}
 
+	if err := amdSysfsUpdateChroot(chroot, spec, conf); err != nil {
+		return fmt.Errorf("error configuring chroot for AMD GPUs: %w", err)
+	}
+
 	if err := specutils.SafeMount("", chroot, "",
 		unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC,
 		"", "/proc"); err != nil {
@@ -325,6 +330,43 @@ func rdmaSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config)
 		if err := bindMountSysfsInChrootReadonly(chroot, portsPath, portsPath); err != nil {
 			return fmt.Errorf("bind-mounting %q read-only in chroot: %w", portsPath, err)
 		}
+	}
+	return nil
+}
+
+// amdSysfsUpdateChroot collects the host's AMD GPU driver settings and KFD
+// topology for the GPUs whose render nodes the spec lists, and saves them as
+// a JSON snapshot in the sandbox chroot. The sentry later builds the
+// sandbox's /sys/devices/virtual/kfd/kfd, /sys/class/drm and PCI sysfs trees
+// from the snapshot, and uses it to configure amdproxy.
+//
+// Preconditions: Must run before pivot_root, while the host /sys and /dev
+// are still reachable.
+func amdSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config) error {
+	if !specutils.AMDProxyEnabled(spec, conf) {
+		return nil
+	}
+	hasKFD, renderMinors := specutils.AMDDevicesInSpec(spec)
+	if len(renderMinors) == 0 {
+		// amdconf.CollectHostSettings exposes every host GPU if no render
+		// minors are given; never expose GPUs that the spec does not list.
+		return fmt.Errorf("amdproxy requires at least one /dev/dri/renderD* device in the spec")
+	}
+	allowedCaps, err := specutils.AMDProxyDriverCapsAllowed(conf)
+	if err != nil {
+		return err
+	}
+	hs, err := amdconf.CollectHostSettingsWithOptions(amdconf.CollectOptions{
+		AllowedRenderMinors: renderMinors,
+		AllowUnsupported:    conf.AMDProxyAllowUnsupported == config.AMDProxyEnabled,
+		ProbeTileConfig:     hasKFD && allowedCaps&amdconf.CapCompute != 0,
+		ProbeUserQ:          allowedCaps&(amdconf.CapCompute|amdconf.CapGraphics) != 0,
+	})
+	if err != nil {
+		return fmt.Errorf("collecting AMD GPU host settings: %w", err)
+	}
+	if err := hs.Save(filepath.Join(chroot, amdconf.SnapshotPath)); err != nil {
+		return fmt.Errorf("saving AMD GPU host settings: %w", err)
 	}
 	return nil
 }

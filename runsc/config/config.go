@@ -30,6 +30,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/version"
@@ -438,6 +439,19 @@ type Config struct {
 	// still in development.
 	RDMAProxy bool `flag:"rdmaproxy"`
 
+	// AMDProxy enables support for AMD GPUs via /dev/kfd and
+	// /dev/dri/renderD*.
+	AMDProxy AMDProxyMode `flag:"amdproxy"`
+
+	// AMDProxyAllowedDriverCapabilities is a comma-separated list of AMD GPU
+	// driver capabilities that are allowed to be requested by the
+	// container.
+	AMDProxyAllowedDriverCapabilities string `flag:"amdproxy-allowed-driver-capabilities"`
+
+	// AMDProxyAllowUnsupported allows amdproxy to be initialized on
+	// unsupported AMD GPU targets or driver versions.
+	AMDProxyAllowUnsupported AMDProxyMode `flag:"amdproxy-allow-unsupported"`
+
 	// TestOnlyAllowRunAsCurrentUserWithoutChroot should only be used in
 	// tests. It allows runsc to start the sandbox process as the current
 	// user, and without chrooting the sandbox process. This can be
@@ -692,6 +706,13 @@ func (c *Config) Validate() error {
 	}
 	if unsupported := allowedCaps & ^nvconf.SupportedDriverCaps; unsupported != 0 {
 		return fmt.Errorf("--nvproxy-allowed-driver-capabilities=%q: unsupported capabilities: %v", c.NVProxyAllowedDriverCapabilities, unsupported)
+	}
+	amdAllowedCaps, _, err := amdconf.DriverCapsFromString(c.AMDProxyAllowedDriverCapabilities)
+	if err != nil {
+		return fmt.Errorf("--amdproxy-allowed-driver-capabilities=%q: %w", c.AMDProxyAllowedDriverCapabilities, err)
+	}
+	if unsupported := amdAllowedCaps &^ amdconf.SupportedDriverCaps; unsupported != 0 {
+		return fmt.Errorf("--amdproxy-allowed-driver-capabilities=%q: unsupported capabilities: %v", c.AMDProxyAllowedDriverCapabilities, unsupported)
 	}
 	return nil
 }
@@ -1619,6 +1640,49 @@ func (o *Overlay2) SubMountOverlaySize() string {
 // Medium returns the overlay medium config.
 func (o Overlay2) Medium() OverlayMedium {
 	return o.medium
+}
+
+// AMDProxyMode controls whether an AMD proxy feature is enabled.
+type AMDProxyMode int
+
+const (
+	AMDProxyDisabled AMDProxyMode = iota
+	AMDProxyEnabled
+)
+
+// Set implements flag.Value.
+func (m *AMDProxyMode) Set(v string) error {
+	switch v {
+	case "disabled", "false":
+		*m = AMDProxyDisabled
+	case "enabled", "true":
+		*m = AMDProxyEnabled
+	default:
+		return fmt.Errorf("invalid AMD proxy mode %q (must be enabled or disabled)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to m for flag registration.
+func (m AMDProxyMode) Ptr() *AMDProxyMode {
+	return &m
+}
+
+// Get implements flag.Getter.
+func (m *AMDProxyMode) Get() any {
+	return *m
+}
+
+// String implements flag.Value.
+func (m AMDProxyMode) String() string {
+	switch m {
+	case AMDProxyDisabled:
+		return "disabled"
+	case AMDProxyEnabled:
+		return "enabled"
+	default:
+		panic(fmt.Sprintf("invalid AMD proxy mode %d", m))
+	}
 }
 
 // HostSettingsPolicy dictates how host settings should be handled.

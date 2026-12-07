@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // Register platforms to precompile filters for.
@@ -138,6 +139,34 @@ func optionsToPrecompile() ([]Options, error) {
 			return []Options{rdmaProxyYes, rdmaProxyNo}, nil
 		},
 
+		// Expand AMDProxy and its possible configurations.
+		func(opt Options) ([]Options, error) {
+			// Add the "AMDProxy disabled" configuration.
+			amdProxyNo := opt
+			amdProxyNo.AMDProxy = false
+			amdProxyNo.AMDProxyCaps = 0
+			amdProxyNo.AMDProxyUserQ = false
+			opts := []Options{amdProxyNo}
+			// Sandboxes with other GPU or accelerator proxies do not use
+			// AMD GPUs in practice; do not multiply their configurations.
+			if opt.NVProxy || opt.TPUProxy {
+				return opts, nil
+			}
+
+			// Add a "yes AMDProxy with this capability set" for each popular
+			// set of capabilities, with and without DRM user queues.
+			for _, caps := range amdconf.PopularCapabilitySets() {
+				for _, userQ := range []bool{false, true} {
+					optCopy := opt
+					optCopy.AMDProxy = true
+					optCopy.AMDProxyCaps = caps
+					optCopy.AMDProxyUserQ = userQ
+					opts = append(opts, optCopy)
+				}
+			}
+			return opts, nil
+		},
+
 		// Expand the sets of vendor syscalls that may be available.
 		func(opt Options) ([]Options, error) {
 			noVendorSyscalls := opt
@@ -154,7 +183,7 @@ func optionsToPrecompile() ([]Options, error) {
 		// A device proxy opens host device files for writing on a directory
 		// FD. Of the directfs levels, only HostFSReadWrite allows that.
 		func(opt Options) ([]Options, error) {
-			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy || opt.AMDProxy) {
 				return nil, nil
 			}
 			return []Options{opt}, nil

@@ -25,6 +25,8 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy"
@@ -94,6 +96,9 @@ type Options struct {
 	NVProxyCaps           nvconf.DriverCaps
 	TPUProxy              bool
 	RDMAProxy             bool
+	AMDProxy              bool
+	AMDProxyCaps          amdconf.DriverCaps
+	AMDProxyUserQ         bool
 	ControllerFD          uint32
 	CgoEnabled            bool
 	PluginNetwork         bool
@@ -139,6 +144,9 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "NVProxyCaps=%v ", opt.NVProxyCaps)
 	fmt.Fprintf(&sb, "TPUProxy=%t ", opt.TPUProxy)
 	fmt.Fprintf(&sb, "RDMAProxy=%t ", opt.RDMAProxy)
+	fmt.Fprintf(&sb, "AMDProxy=%t ", opt.AMDProxy)
+	fmt.Fprintf(&sb, "AMDProxyCaps=%v ", opt.AMDProxyCaps)
+	fmt.Fprintf(&sb, "AMDProxyUserQ=%t ", opt.AMDProxyUserQ)
 	fmt.Fprintf(&sb, "CgoEnabled=%t ", opt.CgoEnabled)
 	fmt.Fprintf(&sb, "PluginNetwork=%t ", opt.PluginNetwork)
 	fmt.Fprintf(&sb, "VendorSyscalls=%q ", opt.VendorSyscalls.Key())
@@ -173,6 +181,9 @@ func Warnings(opt Options) []string {
 	}
 	if opt.RDMAProxy {
 		warnings = append(warnings, "RDMA device proxy enabled: syscall filters less restrictive!")
+	}
+	if opt.AMDProxy {
+		warnings = append(warnings, "AMD GPU driver proxy enabled: syscall filters less restrictive!")
 	}
 	if opt.CgoEnabled {
 		warnings = append(warnings, "CGO enabled: syscall filters less restrictive!")
@@ -235,6 +246,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	}
 	if opt.RDMAProxy {
 		s.Merge(rdmaproxy.Filters())
+	}
+	if opt.AMDProxy {
+		s.Merge(amdproxy.Filters(opt.AMDProxyCaps, opt.AMDProxyUserQ))
 	}
 	if opt.CgoEnabled {
 		s.Merge(cgoFilters())

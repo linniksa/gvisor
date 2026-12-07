@@ -207,6 +207,9 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Bool("nvproxy-allow-unsupported-driver", false, "allow nvproxy to be initialized with an unsupported driver version.")
 	flagSet.String("nvproxy-allowed-driver-capabilities", "utility,compute", "Comma separated list of NVIDIA driver capabilities that are allowed to be requested by the container. If 'all' is specified here, it is resolved to all driver capabilities supported in nvproxy. If 'all' is requested by the container, it is resolved to this list.")
 	flagSet.Bool("rdmaproxy", false, "WIP: enable RDMA support for containers with /dev/infiniband/uverbs* devices.")
+	flagSet.Var(AMDProxyDisabled.Ptr(), "amdproxy", "AMD GPU proxy mode for /dev/kfd and /dev/dri/renderD*: enabled or disabled.")
+	flagSet.String("amdproxy-allowed-driver-capabilities", "utility", "Comma separated list of AMD GPU driver capabilities that are allowed to be requested by the container.")
+	flagSet.Var(AMDProxyDisabled.Ptr(), "amdproxy-allow-unsupported", "Allow amdproxy on unsupported AMD GPU targets or driver versions: enabled or disabled.")
 	flagSet.Bool("tpuproxy", false, "LEGACY: enable support for TPU devices. TPU support gets automatically enabled if TPU devices are present in the OCI spec.")
 
 	// Test flags, not to be used outside tests, ever.

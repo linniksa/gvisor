@@ -88,11 +88,18 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 			return nil, err
 		}
 	}
+	addedKFD := false
 	if spec.Linux != nil {
 		filter := newSpecDeviceFilter(conf, spec)
 		for _, dev := range spec.Linux.Devices {
 			if !filter.needsHostAccess(&dev) {
 				continue
+			}
+			if dev.Path == amdKFDPath && filter.amdproxyRoot {
+				if addedKFD {
+					continue
+				}
+				addedKFD = true
 			}
 			if err := add(dev.Path, "rw"); err != nil {
 				// A spec entry whose host path is not a device has no host
@@ -102,6 +109,13 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 				}
 				return nil, err
 			}
+		}
+	}
+	if specutils.AMDProxyEnabled(spec, conf) && specutils.IsRootContainer(spec) && !addedKFD {
+		// Chroot setup probes KFD even for a render-only spec. The dev
+		// gofer exposes only the devices explicitly listed by the spec.
+		if err := add(amdKFDPath, "rw"); err != nil && !errors.Is(err, errNotDevice) {
+			return nil, err
 		}
 	}
 	if specutils.GPUFunctionalityRequestedViaHook(spec, conf) {
@@ -120,6 +134,8 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 	return rules, nil
 }
 
+const amdKFDPath = "/dev/kfd"
+
 // specDeviceFilter selects the spec devices that a sandbox process may open
 // on the host.
 type specDeviceFilter struct {
@@ -133,9 +149,11 @@ type specDeviceFilter struct {
 	// implements no block devices under any policy.
 	passthrough bool
 
-	// nvproxy, tpuproxy and rdmaproxy are true if the device proxy is
-	// enabled.
+	// Each flag tracks whether its device proxy is enabled.
 	nvproxy, tpuproxy, rdmaproxy bool
+
+	// Only the root spec can add devices on behalf of amdproxy.
+	amdproxyRoot bool
 
 	// devGofer is true if the container has a dev gofer.
 	// A spec with no root filesystem starts no gofer.
@@ -144,12 +162,13 @@ type specDeviceFilter struct {
 
 func newSpecDeviceFilter(conf *config.Config, spec *specs.Spec) specDeviceFilter {
 	return specDeviceFilter{
-		hooks:       spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0,
-		passthrough: conf.CharacterDevicePolicy.AllowsPassthrough(),
-		nvproxy:     specutils.NVProxyEnabled(spec, conf),
-		tpuproxy:    specutils.TPUProxyEnabled(spec, conf),
-		rdmaproxy:   specutils.RDMAEnabled(spec, conf),
-		devGofer:    spec.Root != nil && shouldCreateDeviceGofer(spec, conf),
+		hooks:        spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0,
+		passthrough:  conf.CharacterDevicePolicy.AllowsPassthrough(),
+		nvproxy:      specutils.NVProxyEnabled(spec, conf),
+		tpuproxy:     specutils.TPUProxyEnabled(spec, conf),
+		rdmaproxy:    specutils.RDMAEnabled(spec, conf),
+		amdproxyRoot: specutils.IsRootContainer(spec) && specutils.AMDProxyEnabled(spec, conf),
+		devGofer:     spec.Root != nil && shouldCreateDeviceGofer(spec, conf),
 	}
 }
 
@@ -162,8 +181,12 @@ func (f *specDeviceFilter) needsHostAccess(dev *specs.LinuxDevice) bool {
 	if (dev.Type == "c" || dev.Type == "u") && f.passthrough {
 		return true
 	}
+	// Startup probes AMD devices even when the root spec has no rootfs.
+	if f.amdproxyRoot && sandboxsetup.ShouldExposeAMDDevice(dev.Path) {
+		return true
+	}
 	// Device proxies use the devices that the gofer mounts for the dev gofer.
-	return f.devGofer && sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy)
+	return f.devGofer && sandboxsetup.ShouldExposeDevice(dev.Path, f.nvproxy, f.tpuproxy, f.rdmaproxy, false)
 }
 
 // errNotDevice is wrapped by errors for paths that are not devices.

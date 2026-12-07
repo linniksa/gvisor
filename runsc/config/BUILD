@@ -20,6 +20,7 @@ go_library(
     deps = [
         "//pkg/log",
         "//pkg/refs",
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sync",
         "//runsc/flag",
@@ -31,12 +32,15 @@ go_test(
     name = "config_test",
     size = "small",
     srcs = [
+        "amdproxy_test.go",
         "config_test.go",
         "flags_test.go",
     ],
     embed = [":config"],
     deps = [
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//runsc/flag",
+        "//runsc/specutils",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )

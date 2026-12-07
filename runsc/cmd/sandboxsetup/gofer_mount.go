@@ -600,17 +600,31 @@ func ShouldExposeRDMADevice(path string) bool {
 	return strings.HasPrefix(path, "/dev/infiniband/uverbs")
 }
 
+// ShouldExposeAMDDevice returns true if path refers to an AMD GPU device
+// (/dev/kfd or a DRM render node) which should be exposed to the container.
+// DRM primary nodes (/dev/dri/card*) are not proxied.
+//
+// Precondition: amdproxy is enabled.
+func ShouldExposeAMDDevice(path string) bool {
+	if path == "/dev/kfd" {
+		return true
+	}
+	_, ok := specutils.AMDRenderMinorFromPath(path)
+	return ok
+}
+
 // ShouldExposeDevice returns true if an enabled device proxy uses the device
 // at path. These devices are mounted in the gofer's /dev directory.
 // A path that is not clean is never exposed.
-func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
+func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy, amdproxy bool) bool {
 	if filepath.Clean(path) != path {
 		log.Warningf("Not exposing device %q: its path is not clean", path)
 		return false
 	}
 	return (nvproxy && ShouldExposeNvidiaDevice(path)) ||
 		(tpuproxy && ShouldExposeTpuDevice(path)) ||
-		(rdmaproxy && ShouldExposeRDMADevice(path))
+		(rdmaproxy && ShouldExposeRDMADevice(path)) ||
+		(amdproxy && ShouldExposeAMDDevice(path))
 }
 
 // SetupDev mounts devices from the OCI spec into the gofer's /dev directory.
@@ -625,8 +639,9 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 	nvproxyEnabled := specutils.NVProxyEnabled(spec, conf)
 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
+	amdproxyEnabled := specutils.AMDProxyEnabled(spec, conf)
 	for _, dev := range spec.Linux.Devices {
-		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
+		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled, amdproxyEnabled) {
 			continue
 		}
 		// The rootfs may contain symlinks at dev.Path; resolve them within

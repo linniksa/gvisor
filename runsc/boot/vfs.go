@@ -37,6 +37,8 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -180,6 +182,88 @@ func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rd
 		return err
 	}
 
+	if err := amdproxyRegisterDevices(info, vfsObj); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// amdproxyRegisterDevices registers /dev/kfd and the /dev/dri/renderD* nodes
+// of the AMD GPUs in info.amdHostSettings, which were collected for the
+// render nodes listed in the root container's spec.
+//
+// amdproxy is registered once for the sandbox, with the capabilities that any
+// container may be granted (--amdproxy-allowed-driver-capabilities), which
+// also bound the sandbox's seccomp filters. Unlike nvproxy, whose driver
+// capabilities are additionally enforced by nvidia-container-cli, amdproxy is
+// the only enforcement point of AMD GPU driver capabilities. Each container
+// is therefore admitted with an amdproxy.ContainerPolicy restricting the
+// files opened on its behalf to the capabilities that it requests via
+// AMD_DRIVER_CAPABILITIES and the GPUs that its spec lists; this function
+// sets the root container's policy.
+func amdproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem) error {
+	return amdproxyRegisterDevicesWithHostOps(info, vfsObj, nil)
+}
+
+func amdProxyPlatformSupportsKFDMMap(platformName string) bool {
+	return platformName == "kvm"
+}
+
+func validateAMDProxyRuntime(spec *specs.Spec, platformName string, directFS bool, caps amdconf.DriverCaps) error {
+	hasKFD, _ := specutils.AMDDevicesInSpec(spec)
+	if !hasKFD {
+		return nil
+	}
+	if !directFS {
+		return fmt.Errorf("amdproxy: /dev/kfd requires --directfs=true so the sentry opens /dev/kfd in-process (Linux amdkfd rejects ioctl/mmap from a different process than the opener)")
+	}
+	if caps&amdconf.CapCompute != 0 && !amdProxyPlatformSupportsKFDMMap(platformName) {
+		return fmt.Errorf("amdproxy: compute capability with /dev/kfd is not supported on platform %q; Linux kfd_mmap() requires mmap(2) from the process that opened /dev/kfd (use --platform=kvm)", platformName)
+	}
+	return nil
+}
+
+// amdproxyRegisterDevicesWithHostOps implements amdproxyRegisterDevices.
+// hostOps implements amdproxy's host kernel interactions; if nil, the real
+// host kernel is used. Tests substitute a fake.
+func amdproxyRegisterDevicesWithHostOps(info *containerInfo, vfsObj *vfs.VirtualFilesystem, hostOps amdproxy.HostOps) error {
+	if !specutils.AMDProxyEnabled(info.spec, info.conf) {
+		return nil
+	}
+	if info.amdHostSettings == nil {
+		return fmt.Errorf("amdproxy is enabled but AMD GPU host settings are missing")
+	}
+	allowedCaps, err := specutils.AMDProxyDriverCapsAllowed(info.conf)
+	if err != nil {
+		return fmt.Errorf("AMD GPU driver capabilities: %w", err)
+	}
+	rootCaps, err := specutils.AMDProxyDriverCapsFromEnv(info.spec, info.conf)
+	if err != nil {
+		return fmt.Errorf("AMD GPU driver capabilities: %w", err)
+	}
+	if rootCaps == 0 {
+		return fmt.Errorf("the container requests no AMD GPU driver capabilities")
+	}
+	if err := validateAMDProxyRuntime(info.spec, info.conf.Platform, info.conf.DirectFS, rootCaps); err != nil {
+		return err
+	}
+	devInfo, err := amdproxy.Register(vfsObj, &amdproxy.Options{
+		HostSettings: info.amdHostSettings,
+		DriverCaps:   allowedCaps,
+		UseDevGofer:  true,
+		HostOps:      hostOps,
+	})
+	if err != nil {
+		return fmt.Errorf("registering amdproxy driver: %w", err)
+	}
+	if err := devInfo.SetContainerPolicy(info.containerName, amdproxy.ContainerPolicy{
+		DriverCaps:   rootCaps,
+		RenderMinors: info.amdHostSettings.AllowedRenderMinors(),
+	}); err != nil {
+		return fmt.Errorf("configuring amdproxy for container %q: %w", info.containerName, err)
+	}
+	info.amdproxyDevInfo = devInfo
 	return nil
 }
 
@@ -517,11 +601,26 @@ type containerMounter struct {
 	// hostFS is the host filesystem access that the sandbox seccomp filters
 	// allow.
 	hostFS filter.HostFSAccess
+
+	// amdHostSettings describes the AMD GPUs available to the container, from
+	// which its sysfs synthesizes the AMD GPU topology, or nil if the
+	// container has no AMD GPU access.
+	amdHostSettings *amdconf.HostSettings
+
+	// amdKFDMajor is the char-device major of the sandbox's /dev/kfd, or 0 if
+	// amdproxy has not registered it.
+	amdKFDMajor uint32
+
+	// rdmaSysfs is the RDMA sysfs snapshot from which the container's sysfs
+	// synthesizes the RDMA topology, without the PCI functions of the
+	// sandbox's AMD GPUs that are unavailable to the container (see
+	// filterRDMASnapshotForAMDContainer), or nil if RDMA is disabled.
+	rdmaSysfs *rdma.Snapshot
 }
 
 // +checklocks:l.mu
 func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
-	return &containerMounter{
+	c := &containerMounter{
 		l:                 l,
 		root:              info.spec.Root,
 		mounts:            compileMounts(info.spec, info.conf),
@@ -535,7 +634,118 @@ func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
 		rootfsUpperTarFD:  info.rootfsUpperTarFD,
 		conf:              info.conf,
 		hostFS:            l.hostFS,
+		rdmaSysfs:         filterRDMASnapshotForAMDContainer(l.rdmaSysfs, l.amdHostSettings, info.amdHostSettings),
 	}
+	if info.amdHostSettings != nil {
+		c.amdHostSettings = info.amdHostSettings
+		if info.amdproxyDevInfo != nil {
+			c.amdKFDMajor = info.amdproxyDevInfo.KFDMajor
+		}
+	}
+	return c
+}
+
+// filterRDMASnapshotForAMDContainer returns snap without the PCI functions of
+// the sandbox's AMD GPUs (sandboxAMD) that are not available to a container
+// (containerAMD, nil if the container has no AMD GPU access), nor those of
+// any other AMD GPU (by PCI vendor) not available to the container, e.g. host
+// AMD GPUs collected by rdma that the root container did not request, nor the
+// PCI bridges and root complexes that lead only to them.
+//
+// The RDMA snapshot includes GPU PCI functions so that NCCL/RCCL can locate
+// GPUs relative to NICs. Without filtering, a container restricted to a
+// subset of the sandbox's AMD GPUs, or with none, would discover the PCI
+// identity and topology of the others in its /sys, although its AMD GPU
+// sysfs hides them. RDMA devices (NICs) are never filtered.
+//
+// snap is not modified; if nothing is filtered, it is returned as is.
+func filterRDMASnapshotForAMDContainer(snap *rdma.Snapshot, sandboxAMD, containerAMD *amdconf.HostSettings) *rdma.Snapshot {
+	if snap == nil || sandboxAMD == nil {
+		return snap
+	}
+	available := map[string]bool{}
+	if containerAMD != nil {
+		for i := range containerAMD.GPUs {
+			available[containerAMD.GPUs[i].PCIPath] = true
+		}
+	}
+	excludedGPUs := map[string]bool{}
+	for i := range sandboxAMD.GPUs {
+		if p := sandboxAMD.GPUs[i].PCIPath; p != "" && !available[p] {
+			excludedGPUs[p] = true
+		}
+	}
+	excluded := func(p string) bool {
+		for gpu := range excludedGPUs {
+			if p == gpu || strings.HasPrefix(p, gpu+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	isAncestorOrSelf := func(ancestor, p string) bool {
+		return p == ancestor || strings.HasPrefix(p, ancestor+"/")
+	}
+
+	// keptLeaves are the PCI functions that remain visible: those of RDMA
+	// devices, and every other leaf of the snapshot that is not, or is not
+	// below, an excluded GPU, and is not an AMD GPU unavailable to the
+	// container. The latter covers AMD GPUs collected by rdma that the root
+	// container did not request (and are thus absent from sandboxAMD).
+	nicLeaves := map[string]bool{}
+	for i := range snap.Devices {
+		nicLeaves[snap.Devices[i].LeafPCI] = true
+	}
+	keptLeaves := map[string]bool{}
+	for leaf := range nicLeaves {
+		keptLeaves[leaf] = true
+	}
+	for _, n := range snap.PCINodes {
+		isLeaf := true
+		for _, m := range snap.PCINodes {
+			if strings.HasPrefix(m.Path, n.Path+"/") {
+				isLeaf = false
+				break
+			}
+		}
+		if isLeaf && (nicLeaves[n.Path] || (!excluded(n.Path) && (!isAMDGPUPCINode(n) || available[n.Path]))) {
+			keptLeaves[n.Path] = true
+		}
+	}
+	// Keep the nodes that are, or are ancestors of, kept leaves. Bridges and
+	// root complexes leading only to excluded GPUs are dropped.
+	keptNodes := make([]rdma.PCINode, 0, len(snap.PCINodes))
+	for _, n := range snap.PCINodes {
+		for leaf := range keptLeaves {
+			if isAncestorOrSelf(n.Path, leaf) {
+				keptNodes = append(keptNodes, n)
+				break
+			}
+		}
+	}
+	if len(keptNodes) == len(snap.PCINodes) {
+		// Nothing was filtered out.
+		return snap
+	}
+	if len(keptNodes) == 0 && len(snap.Devices) == 0 {
+		// Nothing RDMA-related is left (populateRDMASysfs rejects an empty
+		// snapshot).
+		return nil
+	}
+	filtered := *snap
+	filtered.PCINodes = keptNodes
+	return &filtered
+}
+
+// isAMDGPUPCINode returns whether n is an AMD PCI function, per its vendor
+// attribute.
+func isAMDGPUPCINode(n rdma.PCINode) bool {
+	v, ok := n.Attrs["vendor"]
+	if !ok {
+		return false
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(v), 0, 32)
+	return err == nil && id == amdconf.PCIVendorAMD
 }
 
 func (c *containerMounter) checkDispenser() error {
@@ -1134,7 +1344,8 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	if err := c.checkHostFSAccess(need, "mount", submount.mount.Destination); err != nil {
 		return nil, err
 	}
-	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	amdSysfs, amdKFDMajor := c.amdSysfs()
+	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.rdmaSysfs, amdSysfs, amdKFDMajor)
 	if err != nil {
 		return nil, fmt.Errorf("mountOptions failed: %w", err)
 	}
@@ -1198,9 +1409,17 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	return mnt, nil
 }
 
+// amdSysfs returns the AMD GPU settings from which the container's sysfs
+// synthesizes the AMD GPU topology (nil if the container has no AMD GPU
+// access), and the char-device major of the sandbox's /dev/kfd (or 0 if
+// amdproxy has not registered it).
+func (c *containerMounter) amdSysfs() (*amdconf.HostSettings, uint32) {
+	return c.amdHostSettings, c.amdKFDMajor
+}
+
 // getMountNameAndOptions retrieves the fsName, opts, and useOverlay values
 // used for mounts.
-func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot) (string, *vfs.MountOptions, error) {
+func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot, amdSysfs *amdconf.HostSettings, amdKFDMajor uint32) (string, *vfs.MountOptions, error) {
 	fsName := m.mount.Type
 	var (
 		mopts        = m.mount.Options
@@ -1231,6 +1450,8 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 		sysData := &sys.InternalData{
 			EnableTPUProxyPaths: specutils.TPUProxyEnabled(spec, conf),
 			RDMASysfs:           rdmaSysfs,
+			AMDSysfs:            amdSysfs,
+			AMDKFDMajor:         amdKFDMajor,
 		}
 		if len(productName) > 0 {
 			sysData.ProductName = productName
@@ -1806,7 +2027,8 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
 	// Mount the master using the options from the hint (mount annotations).
 	origOpts := mntInfo.mount.Options
 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
-	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	amdSysfs, amdKFDMajor := c.amdSysfs()
+	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.rdmaSysfs, amdSysfs, amdKFDMajor)
 	mntInfo.mount.Options = origOpts
 	if err != nil {
 		return nil, err
@@ -2115,6 +2337,10 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 			}
 			log.Infof("Switching %v device major number from %d to %d", devSpec.Path, devSpec.Major, major)
 		}
+	} else if amdMajor, amdMinor, handled, err := normalizeAMDProxyDevice(info, &devSpec); err != nil {
+		return err
+	} else if handled {
+		major, minor = amdMajor, amdMinor
 	} else if nvInfo := info.nvproxyDevInfo; nvInfo != nil {
 		var nvMajor uint32
 		switch {
@@ -2131,6 +2357,45 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		}
 	}
 	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
+}
+
+// normalizeAMDProxyDevice returns the sentry device number of devSpec if it is
+// an amdproxy device (/dev/kfd or /dev/dri/renderD<N>) and amdproxy is
+// enabled for the container; handled is false otherwise. The device numbers
+// in the spec are those of the host, which are ignored: /dev/kfd's major is
+// dynamically allocated by both the host and the sentry, and render nodes
+// are identified by their path (as the device gofer opens them).
+func normalizeAMDProxyDevice(info *containerInfo, devSpec *specs.LinuxDevice) (major, minor uint32, handled bool, err error) {
+	devInfo := info.amdproxyDevInfo
+	if devInfo == nil {
+		return 0, 0, false, nil
+	}
+	if devSpec.Path == "/dev/kfd" {
+		if devSpec.Type != "c" && devSpec.Type != "u" {
+			return 0, 0, false, fmt.Errorf("AMD GPU device %q has type %q, want a character device", devSpec.Path, devSpec.Type)
+		}
+		major, minor = devInfo.KFDMajor, 0
+	} else if renderMinor, ok := specutils.AMDRenderMinorFromPath(devSpec.Path); ok {
+		if devSpec.Type != "c" && devSpec.Type != "u" {
+			return 0, 0, false, fmt.Errorf("AMD GPU device %q has type %q, want a character device", devSpec.Path, devSpec.Type)
+		}
+		if info.amdHostSettings == nil {
+			return 0, 0, false, fmt.Errorf("AMD GPU device %q is not exposed to the container", devSpec.Path)
+		}
+		if _, exposed := info.amdHostSettings.GPUByRenderMinor(renderMinor); !exposed {
+			return 0, 0, false, fmt.Errorf("AMD GPU device %q is not exposed to the container", devSpec.Path)
+		}
+		if devInfo.DRMMajor == 0 {
+			return 0, 0, false, fmt.Errorf("amdproxy has no DRM device major for %q", devSpec.Path)
+		}
+		major, minor = devInfo.DRMMajor, renderMinor
+	} else {
+		return 0, 0, false, nil
+	}
+	if uint64(devSpec.Major) != uint64(major) || uint64(devSpec.Minor) != uint64(minor) {
+		log.Infof("Switching %s device number from %d:%d to %d:%d", devSpec.Path, devSpec.Major, devSpec.Minor, major, minor)
+	}
+	return major, minor, true, nil
 }
 
 func nvproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, nvidiaDriverVersion nvconf.DriverVersion) error {

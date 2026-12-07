@@ -46,6 +46,8 @@ import (
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/control"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/cxproxy"
@@ -150,6 +152,14 @@ type containerInfo struct {
 
 	// nvproxyDevInfo holds information on nvproxy devices.
 	nvproxyDevInfo *nvproxy.DeviceInfo
+
+	// amdHostSettings holds information on the host AMD GPU driver stack
+	// and the AMD GPUs exposed to the sandbox, or nil if amdproxy is
+	// disabled.
+	amdHostSettings *amdconf.HostSettings
+
+	// amdproxyDevInfo holds information on amdproxy devices.
+	amdproxyDevInfo *amdproxy.DeviceInfo
 
 	// applicationCores is the number of CPU cores gVisor reports to user
 	// applications.
@@ -260,6 +270,10 @@ type Loader struct {
 	// rdmaSysfs is the host sysfs snapshot for RDMA device topology, or
 	// nil when disabled.
 	rdmaSysfs *rdma.Snapshot
+
+	// amdHostSettings is the host AMD GPU settings snapshot, or nil when
+	// amdproxy is disabled.
+	amdHostSettings *amdconf.HostSettings
 
 	// cpuQuota and cpuPeriod are the raw host CFS settings that should be
 	// exposed through sandbox cgroupfs.
@@ -551,6 +565,9 @@ type Args struct {
 	// RDMASysfs is the host sysfs snapshot for RDMA device topology, or
 	// nil when disabled.
 	RDMASysfs *rdma.Snapshot
+	// AMDHostSettings is the host AMD GPU settings snapshot, or nil when
+	// amdproxy is disabled.
+	AMDHostSettings *amdconf.HostSettings
 	// PodInitConfigFD is the file descriptor to a file passed in the
 	//	--pod-init-config flag
 	PodInitConfigFD int
@@ -657,15 +674,31 @@ func getRootCredentials(spec *specs.Spec, conf *config.Config, userNs *auth.User
 //
 // This exists for GPU profiling: profilers such as Nsight Systems/CUPTI anchor
 // the GPU timeline in the host's CLOCK_MONOTONIC_RAW domain, which drifts from
-// CLOCK_MONOTONIC by NTP frequency adjustment. When nvproxy grants
-// CapProfiling, the sandbox must therefore serve a CLOCK_MONOTONIC_RAW in that
-// same (absolute, unadjusted) domain. It is enabled only in that case.
+// CLOCK_MONOTONIC by NTP frequency adjustment. Similarly, KFD reports the CPU
+// timestamp of AMDKFD_IOC_GET_CLOCK_COUNTERS in the CLOCK_MONOTONIC_RAW
+// domain. When nvproxy or amdproxy may grant CapProfiling, the sandbox must
+// therefore serve a CLOCK_MONOTONIC_RAW in that same (absolute, unadjusted)
+// domain. It is enabled only in that case.
+//
+// The kernel clock is sandbox-wide, so (as for nvproxy) this is decided once
+// at boot from the capabilities that any container may be granted
+// (AMDProxyDriverCapsAllowed), rather than those requested by the root
+// container. amdproxy additionally only reports the host's raw
+// system_clock_counter from AMDKFD_IOC_GET_CLOCK_COUNTERS to FDs whose
+// effective capabilities include CapProfiling; other FDs receive the
+// sandbox's CLOCK_MONOTONIC instead.
 func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
-	if !specutils.NVProxyEnabled(spec, conf) {
-		return false
+	if specutils.NVProxyEnabled(spec, conf) {
+		if caps, err := specutils.NVProxyDriverCapsAllowed(conf); err == nil && caps&nvconf.CapProfiling != 0 {
+			return true
+		}
 	}
-	caps, err := specutils.NVProxyDriverCapsAllowed(conf)
-	return err == nil && caps&nvconf.CapProfiling != 0
+	if specutils.AMDProxyEnabled(spec, conf) {
+		if caps, err := specutils.AMDProxyDriverCapsAllowed(conf); err == nil && caps&amdconf.CapProfiling != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // New initializes a new kernel loader configured by spec.
@@ -726,6 +759,7 @@ func New(args Args) (*Loader, error) {
 		startupTimer:          args.StartupTimer,
 		productName:           args.ProductName,
 		rdmaSysfs:             args.RDMASysfs,
+		amdHostSettings:       args.AMDHostSettings,
 		cpuQuota:              args.CPUQuota,
 		cpuPeriod:             args.CPUPeriod,
 		hostTHP:               args.HostTHP,
@@ -772,6 +806,7 @@ func New(args Args) (*Loader, error) {
 		spec:               args.Spec,
 		goferMountConfs:    args.GoferMountConfs,
 		nvidiaHostSettings: args.NvidiaHostSettings,
+		amdHostSettings:    args.AMDHostSettings,
 		applicationCores:   args.NumCPU,
 	}
 
@@ -1380,7 +1415,8 @@ func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*conta
 		// HostFSReadWrite when a device proxy is enabled.
 		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
 			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
-			specutils.RDMAEnabled(l.root.spec, l.root.conf)
+			specutils.RDMAEnabled(l.root.spec, l.root.conf) ||
+			specutils.AMDProxyEnabled(l.root.spec, l.root.conf)
 		if hasDeviceProxy {
 			return filter.HostFSReadWrite
 		}
@@ -1550,6 +1586,30 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
+		var (
+			amdproxyCaps  amdconf.DriverCaps
+			amdproxyUserQ bool
+		)
+		amdproxyEnabled := specutils.AMDProxyEnabled(l.root.spec, l.root.conf)
+		if amdproxyEnabled {
+			var err error
+			// As for nvproxy, use the set of allowed capabilities, since
+			// subsequent containers may request more than the root
+			// container.
+			if amdproxyCaps, err = specutils.AMDProxyDriverCapsAllowed(l.root.conf); err != nil {
+				return fmt.Errorf("AMD GPU capabilities: %w", err)
+			}
+			// DRM user queue ioctls are only permitted if they are usable
+			// on some exposed GPU.
+			if l.amdHostSettings != nil {
+				for _, gpu := range l.amdHostSettings.GPUs {
+					if gpu.HasUserQ {
+						amdproxyUserQ = true
+						break
+					}
+				}
+			}
+		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
@@ -1561,6 +1621,9 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			NVProxyCaps:           nvproxyCaps,
 			TPUProxy:              specutils.TPUProxyEnabled(l.root.spec, l.root.conf),
 			RDMAProxy:             specutils.RDMAEnabled(l.root.spec, l.root.conf),
+			AMDProxy:              amdproxyEnabled,
+			AMDProxyCaps:          amdproxyCaps,
+			AMDProxyUserQ:         amdproxyUserQ,
 			ControllerFD:          uint32(l.ctrl.srv.FD()),
 			CgoEnabled:            config.CgoEnabled,
 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
@@ -1810,8 +1873,18 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
 	}
+	if ep.tg != nil {
+		// A repeated start RPC must not mark a running container as failed
+		// to start.
+		cu.Release()
+		return fmt.Errorf("container %q has already been started", cid)
+	}
 
 	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
+		return err
+	}
+	amdChildHS, amdChildCaps, amdChildMinors, err := l.prepareSubcontainerAMDProxy(spec, conf, cid)
+	if err != nil {
 		return err
 	}
 
@@ -1858,8 +1931,14 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		pidns = l.k.RootPIDNamespace()
 	}
 
+	if err := l.checkSubcontainerAMDContainerNameLocked(spec, cid); err != nil {
+		return err
+	}
 	containerName := l.registerContainerLocked(spec, cid)
 	l.k.RegisterContainerName(cid, containerName)
+	// A container that fails to start must not keep its name, which would
+	// otherwise prevent a later container from reusing it.
+	cu.Add(func() { l.unregisterContainerLocked(cid) }) // +checklocksignore: l.mu is locked above
 	info := &containerInfo{
 		cid:                cid,
 		containerName:      containerName,
@@ -1873,7 +1952,19 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		nvproxyDevInfo:     l.root.nvproxyDevInfo,
 		rootfsUpperTarFD:   rootfsUpperTarFD,
 	}
-	var err error
+	if amdChildHS != nil {
+		// Only this container's GPUs and capabilities are available to
+		// devices opened on its behalf, and its /sys only shows its GPUs.
+		if err := l.root.amdproxyDevInfo.SetContainerPolicy(containerName, amdproxy.ContainerPolicy{
+			DriverCaps:   amdChildCaps,
+			RenderMinors: amdChildMinors,
+		}); err != nil {
+			return fmt.Errorf("container %q: %w", cid, err)
+		}
+		cu.Add(func() { l.root.amdproxyDevInfo.RemoveContainerPolicy(containerName) })
+		info.amdHostSettings = amdChildHS
+		info.amdproxyDevInfo = l.root.amdproxyDevInfo
+	}
 	info.procArgs, err = createProcessArgs(cid, spec, conf, creds, l.k, pidns)
 	if err != nil {
 		return fmt.Errorf("creating new process: %w", err)
@@ -1931,6 +2022,75 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	// No more failures from this point on.
 	cu.Release()
 	return nil
+}
+
+// checkSubcontainerAMDContainerNameLocked rejects subcontainer cid if amdproxy
+// is enabled and its container name already belongs to another live
+// container. AMD GPU policies and device gofers are indexed by container
+// name, so two live containers sharing a name could use each other's GPUs and
+// capabilities.
+//
+// +checklocks:l.mu
+func (l *Loader) checkSubcontainerAMDContainerNameLocked(spec *specs.Spec, cid string) error {
+	if l.root.amdproxyDevInfo == nil {
+		return nil
+	}
+	name := specutils.ContainerName(spec)
+	if name == "" {
+		// Unnamed containers get unique generated names.
+		return nil
+	}
+	// A subcontainer being started has not registered its name yet, so any
+	// existing entry, even one owned by cid, is a live container collision.
+	if existingCID, ok := l.containerIDs[name]; ok {
+		return fmt.Errorf("container %q: container name %q is already in use by live container %q", cid, name, existingCID)
+	}
+	return nil
+}
+
+// prepareSubcontainerAMDProxy validates the AMD GPU request of subcontainer
+// cid at admission. If the container does not enable amdproxy, it returns
+// nil settings: no AMD GPU is then visible or usable in the container.
+// Otherwise, it returns the sandbox's AMD GPU host settings filtered to the
+// container's render nodes, and the driver capabilities and render minors of
+// its amdproxy.ContainerPolicy.
+//
+// Capabilities are bounded by the root container's configuration
+// (--amdproxy-allowed-driver-capabilities), which also bounds the sandbox's
+// seccomp filters and amdproxy registration. GPUs must have been exposed to
+// the sandbox by the root container, since only those were collected and
+// registered.
+//
+// It only reads l.root fields that are immutable after the root container
+// started.
+func (l *Loader) prepareSubcontainerAMDProxy(spec *specs.Spec, conf *config.Config, cid string) (*amdconf.HostSettings, amdconf.DriverCaps, []uint32, error) {
+	enableConf := conf
+	if enableConf == nil {
+		enableConf = l.root.conf
+	}
+	if !specutils.AMDProxyEnabled(spec, enableConf) {
+		return nil, 0, nil, nil
+	}
+	if l.root.amdproxyDevInfo == nil || l.root.amdHostSettings == nil {
+		return nil, 0, nil, fmt.Errorf("container %q requests AMD GPU access, but amdproxy is not enabled in the sandbox", cid)
+	}
+	_, renderMinors := specutils.AMDDevicesInSpec(spec)
+	if len(renderMinors) == 0 {
+		return nil, 0, nil, fmt.Errorf("container %q enables amdproxy without listing any /dev/dri/renderD* device", cid)
+	}
+	childCaps, err := specutils.AMDProxyDriverCapsFromEnv(spec, l.root.conf)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("container %q: AMD GPU driver capabilities: %w", cid, err)
+	}
+	directFS := l.root.conf.DirectFS && (conf == nil || conf.DirectFS)
+	if err := validateAMDProxyRuntime(spec, l.root.conf.Platform, directFS, childCaps); err != nil {
+		return nil, 0, nil, fmt.Errorf("container %q: %w", cid, err)
+	}
+	childHS, err := l.root.amdHostSettings.FilterByRenderMinors(renderMinors)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("container %q requests AMD GPU not exposed to the sandbox: %w", cid, err)
+	}
+	return childHS, childCaps, renderMinors, nil
 }
 
 // +checklocks:l.mu
@@ -2147,8 +2307,17 @@ func (l *Loader) destroySubcontainer(cid string) error {
 			delete(l.processes, key)
 		}
 	}
-	// Cleanup the device gofer.
-	l.k.RemoveDevGofer(l.k.ContainerName(cid))
+	// Cleanup the device gofer and AMD GPU policy, which are indexed by
+	// container name, unless the name now belongs to another live container.
+	// A name that no container owns (e.g. after a failed start) has nothing
+	// left to protect.
+	containerName := l.k.ContainerName(cid)
+	if ownerCID, ok := l.containerIDs[containerName]; !ok || ownerCID == cid {
+		l.k.RemoveDevGofer(containerName)
+		if l.root.amdproxyDevInfo != nil {
+			l.root.amdproxyDevInfo.RemoveContainerPolicy(containerName)
+		}
+	}
 	l.unregisterContainerLocked(cid)
 
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {

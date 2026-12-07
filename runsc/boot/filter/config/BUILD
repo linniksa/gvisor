@@ -24,6 +24,7 @@ go_library(
         "extra_filters_race_arm64.go",
     ],
     visibility = [
+        "//pkg/sentry/devices/amdproxy:__pkg__",
         "//runsc/boot/filter:__subpackages__",
     ],
     deps = [
@@ -31,6 +32,8 @@ go_library(
         "//pkg/log",
         "//pkg/seccomp",
         "//pkg/seccomp/precompiledseccomp",
+        "//pkg/sentry/devices/amdproxy",
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/devices/nvproxy",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/devices/rdmaproxy",
@@ -50,16 +53,20 @@ go_test(
     name = "config_test",
     size = "large",
     srcs = [
+        "amdproxy_test.go",
         "clone_test.go",
         "config_test.go",
     ],
     embed = [":config"],
     deps = [
+        "//pkg/abi/amdgpu",
         "//pkg/abi/linux",
         "//pkg/bpf",
         "//pkg/seccomp",
         "//pkg/seccomp/precompiledseccomp",
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/platform",
         "//pkg/sentry/platform/kvm",
         "//pkg/sentry/platform/systrap",
         "@org_golang_x_sys//unix:go_default_library",

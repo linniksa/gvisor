@@ -55,7 +55,6 @@ go_test(
         "console_test.go",
         "container_save_restore_test.go",
         "container_test.go",
-        "devices_test.go",
         "fscheckpoint_cordon_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
@@ -323,6 +322,25 @@ go_test(
         "//pkg/timing",
         "//runsc/config",
         "//runsc/flag",
+        "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "devices_test",
+    size = "small",
+    srcs = [
+        "devices_amd_test.go",
+        "devices_test.go",
+    ],
+    embed = [":container"],
+    deps = [
+        "//pkg/test/testutil",
+        "//runsc/cgroup",
+        "//runsc/cmd/sandboxsetup",
+        "//runsc/config",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",

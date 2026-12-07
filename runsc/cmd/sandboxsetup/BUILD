@@ -47,6 +47,7 @@ go_test(
     srcs = [
         "cpu_dma_latency_amd64_test.go",
         "fs_test.go",
+        "gofer_mount_amd_test.go",
         "gofer_mount_test.go",
     ],
     embed = [":sandboxsetup"],
