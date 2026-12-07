@@ -34,6 +34,7 @@
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
@@ -56,6 +57,51 @@ void CheckAllMappingBytes(Mapping const& m, char c) {
   for (size_t i = 0; i < v.size(); i++) {
     TEST_CHECK_MSG(v[i] == c, "mapping contains wrong value");
   }
+}
+
+TEST(MadvisePopulateWriteTest, PrefaultsWritablePrivateAnonymousMemory) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(4 * kPageSize, PROT_NONE, MAP_PRIVATE));
+  // Keep the writable range in a separate VMA for the RSS measurement.
+  size_t const length = 2 * kPageSize;
+  auto* range = reinterpret_cast<char*>(m.addr() + kPageSize);
+  ASSERT_THAT(mprotect(range, length, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+
+  auto const before = ASSERT_NO_ERRNO_AND_VALUE(ReadProcSelfSmaps());
+  auto const beforeEntry = ASSERT_NO_ERRNO_AND_VALUE(
+      FindUniqueSmapsEntry(before, reinterpret_cast<uintptr_t>(range)));
+  ASSERT_EQ(beforeEntry.size_kb, length / 1024);
+  ASSERT_EQ(beforeEntry.rss_kb, 0);
+
+  int const ret = madvise(range, length, MADV_POPULATE_WRITE);
+  if (ret == -1 && errno == EINVAL && !IsRunningOnGvisor()) {
+    GTEST_SKIP() << "Native kernel lacks MADV_POPULATE_WRITE";
+  }
+  ASSERT_THAT(ret, SyscallSucceeds());
+
+  auto const entries = ASSERT_NO_ERRNO_AND_VALUE(ReadProcSelfSmaps());
+  auto const entry = ASSERT_NO_ERRNO_AND_VALUE(
+      FindUniqueSmapsEntry(entries, reinterpret_cast<uintptr_t>(range)));
+  EXPECT_EQ(entry.rss_kb, length / 1024);
+}
+
+TEST(MadvisePopulateWriteTest, PreservesDataAndRejectsReadOnlyMemory) {
+  auto m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  auto* page = reinterpret_cast<char*>(m.addr());
+  page[0] = 1;
+  int const ret = madvise(page, kPageSize, MADV_POPULATE_WRITE);
+  if (ret == -1 && errno == EINVAL && !IsRunningOnGvisor()) {
+    GTEST_SKIP() << "Native kernel lacks MADV_POPULATE_WRITE";
+  }
+  ASSERT_THAT(ret, SyscallSucceeds());
+  EXPECT_EQ(page[0], 1);
+  EXPECT_EQ(page[kPageSize - 1], 0);
+
+  ASSERT_THAT(mprotect(page, kPageSize, PROT_READ), SyscallSucceeds());
+  EXPECT_THAT(madvise(page, kPageSize, MADV_POPULATE_WRITE),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 TEST(MadviseDontneedTest, ZerosPrivateAnonPage) {

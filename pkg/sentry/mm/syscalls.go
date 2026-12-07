@@ -1166,6 +1166,52 @@ func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy
 	}
 }
 
+// PopulateWrite prefaults writable private anonymous memory, breaking COW as a
+// write fault would. File and device mappings require separate fault semantics.
+func (mm *MemoryManager) PopulateWrite(ctx context.Context, addr hostarch.Addr, length uint64) error {
+	ar, err := madviseAddrRange(hostarch.UntaggedUserAddr(addr), length)
+	if err != nil {
+		return err
+	}
+	for ar.Start < ar.End {
+		mm.mappingMu.RLock()
+		vseg := mm.vmas.FindSegment(ar.Start)
+		if !vseg.Ok() {
+			mm.mappingMu.RUnlock()
+			return linuxerr.ENOMEM
+		}
+		v := vseg.ValuePtr()
+		if !v.private || v.mappable != nil || !v.effectivePerms.Write {
+			mm.mappingMu.RUnlock()
+			return linuxerr.EINVAL
+		}
+		part := ar.Intersect(vseg.Range())
+		// Bound time under the MM locks, including physical page allocation.
+		if limit := hostarch.Addr(hostarch.HugePageSize); part.Length() > limit {
+			part.End = part.Start + limit
+		}
+		mm.activeMu.Lock()
+		pseg, _, err := mm.getPMAsLocked(ctx, vseg, part, hostarch.Write, false /* callerIndirectCommit */, false /* forPin */)
+		mm.mappingMu.RUnlock()
+		if err != nil {
+			mm.activeMu.Unlock()
+			return err
+		}
+		mm.activeMu.DowngradeLock()
+		if mm.as == nil {
+			mm.activeMu.RUnlock()
+			return linuxerr.EAGAIN
+		}
+		err = mm.mapASLocked(ctx, pseg, part, memmap.PlatformEffectCommit)
+		mm.activeMu.RUnlock()
+		if err != nil {
+			return err
+		}
+		ar.Start = part.End
+	}
+	return nil
+}
+
 // madviseAddrRange converts addr and length to an AddrRange as for madvise(2)
 // (and prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME) =>
 // mm/madvise.c:madvise_vma_anon_name().)

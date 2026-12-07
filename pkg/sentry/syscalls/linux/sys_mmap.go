@@ -214,6 +214,8 @@ func Madvise(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	adv := args[2].Int()
 
 	switch adv {
+	case linux.MADV_POPULATE_WRITE:
+		return 0, nil, t.MemoryManager().PopulateWrite(t, addr, length)
 	case linux.MADV_DONTNEED:
 		return 0, nil, t.MemoryManager().Decommit(addr, length)
 	case linux.MADV_DOFORK:
