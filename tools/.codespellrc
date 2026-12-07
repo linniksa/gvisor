@@ -54,5 +54,7 @@ ignore-words-list =
   stopp,
   # as in "raison d'etre".
   raison,
+  # Linux DRM render device name prefix.
+  renderD,
   # verbatim text from the Contributor Covenant.
   socio-economic,

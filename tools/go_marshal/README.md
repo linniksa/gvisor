@@ -86,6 +86,11 @@ intended for ABI structs, which have these additional restrictions:
 
 ## Working with Non-Packed Structs
 
+Use `+marshal strict` for explicitly laid out ABI types that must reject a
+short byte buffer before accessing it. Strict structs treat blank fields
+as padding and zero them on input and output. A struct with padding cannot
+use a raw copy through `Packed()`.
+
 ABI structs must generally be packed types, meaning they should have no implicit
 padding between short fields. However, if a field is tagged
 `marshal:"unaligned"`, `go_marshal` will fall back to a safer but slower

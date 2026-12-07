@@ -117,6 +117,9 @@ func (g *interfaceGenerator) emitMarshallableForPrimitiveNewtype(nt *ast.Ident) 
 	g.emit("// MarshalBytes implements marshal.Marshallable.MarshalBytes.\n")
 	g.emit("func (%s *%s) MarshalBytes(dst []byte) []byte {\n", g.r, g.typeName())
 	g.inIndent(func() {
+		if g.strict {
+			g.emit("_ = dst[%s.SizeBytes():]\n", g.r)
+		}
 		g.marshalPrimitiveScalar(g.r, nt.Name, "dst")
 		if size, dynamic := g.scalarSize(nt); !dynamic {
 			g.emit("return dst[%d:]\n", size)
@@ -129,6 +132,9 @@ func (g *interfaceGenerator) emitMarshallableForPrimitiveNewtype(nt *ast.Ident) 
 	g.emit("// UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.\n")
 	g.emit("func (%s *%s) UnmarshalBytes(src []byte) []byte {\n", g.r, g.typeName())
 	g.inIndent(func() {
+		if g.strict {
+			g.emit("_ = src[%s.SizeBytes():]\n", g.r)
+		}
 		g.unmarshalPrimitiveScalar(g.r, nt.Name, "src", g.typeName())
 		if size, dynamic := g.scalarSize(nt); !dynamic {
 			g.emit("return src[%d:]\n", size)
@@ -151,6 +157,9 @@ func (g *interfaceGenerator) emitMarshallableForPrimitiveNewtype(nt *ast.Ident) 
 	g.emit("func (%s *%s) MarshalUnsafe(dst []byte) []byte {\n", g.r, g.typeName())
 	g.inIndent(func() {
 		g.emit("size := %s.SizeBytes()\n", g.r)
+		if g.strict {
+			g.emit("_ = dst[size:]\n")
+		}
 		g.emit("gohacks.Memmove(unsafe.Pointer(&dst[0]), unsafe.Pointer(%s), uintptr(size))\n", g.r)
 		g.emit("return dst[size:]\n")
 	})
@@ -160,6 +169,9 @@ func (g *interfaceGenerator) emitMarshallableForPrimitiveNewtype(nt *ast.Ident) 
 	g.emit("func (%s *%s) UnmarshalUnsafe(src []byte) []byte {\n", g.r, g.typeName())
 	g.inIndent(func() {
 		g.emit("size := %s.SizeBytes()\n", g.r)
+		if g.strict {
+			g.emit("_ = src[size:]\n")
+		}
 		g.emit("gohacks.Memmove(unsafe.Pointer(%s), unsafe.Pointer(&src[0]), uintptr(size))\n", g.r)
 		g.emit("return src[size:]\n")
 	})

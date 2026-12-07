@@ -69,11 +69,24 @@ func (g *interfaceGenerator) validateStruct(ts *ast.TypeSpec, st *ast.StructType
 	})
 }
 
+func structHasPadding(st *ast.StructType) bool {
+	hasPadding := false
+	forEachStructField(st, func(f *ast.Field) {
+		for _, name := range f.Names {
+			hasPadding = hasPadding || name.Name == "_"
+		}
+	})
+	return hasPadding
+}
+
 func (g *interfaceGenerator) isStructPacked(st *ast.StructType) bool {
 	packed := true
 	forEachStructField(st, func(f *ast.Field) {
 		if f.Tag != nil {
 			if f.Tag.Value == "`marshal:\"unaligned\"`" {
+				if g.strict {
+					g.abortAt(f.Pos(), "strict marshalling requires explicit layout padding")
+				}
 				if packed {
 					debugfAt(g.f.Position(g.t.Pos()),
 						"%s", fmt.Sprintf("Marking type '%s' as not packed due to tag `marshal:\"unaligned\"`.\n", g.t.Name))
@@ -82,7 +95,18 @@ func (g *interfaceGenerator) isStructPacked(st *ast.StructType) bool {
 			}
 		}
 	})
-	return packed
+	return packed && !(g.strict && structHasPadding(st))
+}
+
+func (g *interfaceGenerator) emitPadding(buf, size string) {
+	if g.strict {
+		if buf == "dst" {
+			g.emit("clear(dst[:%s])\n", size)
+		} else {
+			g.emit("clear(image[initialLen-len(src):initialLen-len(src)+%s])\n", size)
+		}
+	}
+	g.emit("%s = %s[%s:]\n", buf, buf, size)
 }
 
 func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
@@ -138,18 +162,21 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 	g.emit("// MarshalBytes implements marshal.Marshallable.MarshalBytes.\n")
 	g.emit("func (%s *%s) MarshalBytes(dst []byte) []byte {\n", g.r, g.typeName())
 	g.inIndent(func() {
+		if g.strict {
+			g.emit("_ = dst[%s.SizeBytes():]\n", g.r)
+		}
 		forEachStructField(st, fieldDispatcher{
 			primitive: func(n, t *ast.Ident) {
 				if n.Name == "_" {
 					g.emit("// Padding: dst[:sizeof(%s)] ~= %s(0)\n", t.Name, t.Name)
 					if len, dynamic := g.scalarSize(t); !dynamic {
-						g.shift("dst", len)
+						g.emitPadding("dst", fmt.Sprint(len))
 					} else {
 						// We can't use shiftDynamic here because we don't have
 						// an instance of the dynamic type we can reference here
 						// (since the version in this struct is anonymous). Use
 						// a typed nil pointer to call SizeBytes() instead.
-						g.emit("dst = dst[(*%s)(nil).SizeBytes():]\n", t.Name)
+						g.emitPadding("dst", fmt.Sprintf("(*%s)(nil).SizeBytes()", t.Name))
 					}
 					return
 				}
@@ -158,7 +185,7 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 			selector: func(n, tX, tSel *ast.Ident) {
 				if n.Name == "_" {
 					g.emit("// Padding: dst[:sizeof(%s)] ~= %s(0)\n", tX.Name, tSel.Name)
-					g.emit("dst = dst[(*%s.%s)(nil).SizeBytes():]\n", tX.Name, tSel.Name)
+					g.emitPadding("dst", fmt.Sprintf("(*%s.%s)(nil).SizeBytes()", tX.Name, tSel.Name))
 					return
 				}
 				g.marshalScalar(g.fieldAccessor(n), fmt.Sprintf("%s.%s", tX.Name, tSel.Name), "dst")
@@ -168,13 +195,13 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 				if n.Name == "_" {
 					g.emit("// Padding: dst[:sizeof(%s)*%s] ~= [%s]%s{0}\n", t.Name, lenExpr, lenExpr, t.Name)
 					if size, dynamic := g.scalarSize(t); !dynamic {
-						g.emit("dst = dst[%d*(%s):]\n", size, lenExpr)
+						g.emitPadding("dst", fmt.Sprintf("%d*(%s)", size, lenExpr))
 					} else {
 						// We can't use shiftDynamic here because we don't have
 						// an instance of the dynamic type we can reference here
 						// (since the version in this struct is anonymous). Use
 						// a typed nil pointer to call SizeBytes() instead.
-						g.emit("dst = dst[(*%s)(nil).SizeBytes()*(%s):]\n", t.Name, lenExpr)
+						g.emitPadding("dst", fmt.Sprintf("(*%s)(nil).SizeBytes()*(%s)", t.Name, lenExpr))
 					}
 					return
 				}
@@ -194,18 +221,26 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 	g.emit("// UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.\n")
 	g.emit("func (%s *%s) UnmarshalBytes(src []byte) []byte {\n", g.r, g.typeName())
 	g.inIndent(func() {
+		if g.strict {
+			g.emit("_ = src[%s.SizeBytes():]\n", g.r)
+			if structHasPadding(st) {
+				g.recordUsedImport("unsafe")
+				g.emit("initialLen := len(src)\n")
+				g.emit("image := unsafe.Slice((*byte)(unsafe.Pointer(%s)), unsafe.Sizeof(*%s))\n", g.r, g.r)
+			}
+		}
 		forEachStructField(st, fieldDispatcher{
 			primitive: func(n, t *ast.Ident) {
 				if n.Name == "_" {
 					g.emit("// Padding: var _ %s ~= src[:sizeof(%s)]\n", t.Name, t.Name)
 					if len, dynamic := g.scalarSize(t); !dynamic {
-						g.shift("src", len)
+						g.emitPadding("src", fmt.Sprint(len))
 					} else {
 						// We don't have an instance of the dynamic type we can
 						// reference here (since the version in this struct is
 						// anonymous). Use a typed nil pointer to call
 						// SizeBytes() instead.
-						g.shiftDynamic("src", fmt.Sprintf("(*%s)(nil)", t.Name))
+						g.emitPadding("src", fmt.Sprintf("(*%s)(nil).SizeBytes()", t.Name))
 						g.recordPotentiallyNonPackedField(fmt.Sprintf("(*%s)(nil)", t.Name))
 					}
 					return
@@ -215,7 +250,7 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 			selector: func(n, tX, tSel *ast.Ident) {
 				if n.Name == "_" {
 					g.emit("// Padding: %s ~= src[:sizeof(%s.%s)]\n", g.fieldAccessor(n), tX.Name, tSel.Name)
-					g.emit("src = src[(*%s.%s)(nil).SizeBytes():]\n", tX.Name, tSel.Name)
+					g.emitPadding("src", fmt.Sprintf("(*%s.%s)(nil).SizeBytes()", tX.Name, tSel.Name))
 					g.recordPotentiallyNonPackedField(fmt.Sprintf("(*%s.%s)(nil)", tX.Name, tSel.Name))
 					return
 				}
@@ -226,13 +261,13 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 				if n.Name == "_" {
 					g.emit("// Padding: ~ copy([%s]%s(%s), src[:sizeof(%s)*%s])\n", lenExpr, t.Name, g.fieldAccessor(n), t.Name, lenExpr)
 					if size, dynamic := g.scalarSize(t); !dynamic {
-						g.emit("src = src[%d*(%s):]\n", size, lenExpr)
+						g.emitPadding("src", fmt.Sprintf("%d*(%s)", size, lenExpr))
 					} else {
 						// We can't use shiftDynamic here because we don't have
 						// an instance of the dynamic type we can reference here
 						// (since the version in this struct is anonymous). Use
 						// a typed nil pointer to call SizeBytes() instead.
-						g.emit("src = src[(*%s)(nil).SizeBytes()*(%s):]\n", t.Name, lenExpr)
+						g.emitPadding("src", fmt.Sprintf("(*%s)(nil).SizeBytes()*(%s)", t.Name, lenExpr))
 					}
 					return
 				}
@@ -278,6 +313,9 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 			g.recordUsedImport("unsafe")
 			fastMarshal := func() {
 				g.emit("size := %s.SizeBytes()\n", g.r)
+				if g.strict {
+					g.emit("_ = dst[size:]\n")
+				}
 				g.emit("gohacks.Memmove(unsafe.Pointer(&dst[0]), unsafe.Pointer(%s), uintptr(size))\n", g.r)
 				g.emit("return dst[size:]\n")
 			}
@@ -307,6 +345,9 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 			g.recordUsedImport("unsafe")
 			fastUnmarshal := func() {
 				g.emit("size := %s.SizeBytes()\n", g.r)
+				if g.strict {
+					g.emit("_ = src[size:]\n")
+				}
 				g.emit("gohacks.Memmove(unsafe.Pointer(%s), unsafe.Pointer(&src[0]), uintptr(size))\n", g.r)
 				g.emit("return src[size:]\n")
 			}
@@ -333,6 +374,9 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 			g.emit("// Type %s doesn't have a packed layout in memory, fall back to MarshalBytes.\n", g.typeName())
 			g.emit("buf := cc.CopyScratchBuffer(%s.SizeBytes()) // escapes: okay.\n", g.r)
 			g.emit("%s.MarshalBytes(buf) // escapes: fallback.\n", g.r)
+			if g.strict {
+				g.emit("buf = buf[:%s.SizeBytes():%s.SizeBytes()]\n", g.r, g.r)
+			}
 			g.emit("return cc.CopyOutBytes(addr, buf[:limit]) // escapes: okay.\n")
 		}
 		if thisPacked {
@@ -372,6 +416,10 @@ func (g *interfaceGenerator) emitMarshallableForStruct(st *ast.StructType) {
 		fallback := func() {
 			g.emit("// Type %s doesn't have a packed layout in memory, fall back to UnmarshalBytes.\n", g.typeName())
 			g.emit("buf := cc.CopyScratchBuffer(%s.SizeBytes()) // escapes: okay.\n", g.r)
+			if g.strict {
+				g.emit("buf = buf[:%s.SizeBytes():%s.SizeBytes()]\n", g.r, g.r)
+				g.emit("%s.MarshalBytes(buf) // escapes: fallback.\n", g.r)
+			}
 			g.emit("length, err := cc.CopyInBytes(addr, buf[:limit]) // escapes: okay.\n")
 			g.emit("// Unmarshal unconditionally. If we had a short copy-in, this results in a\n")
 			g.emit("// partially unmarshalled struct.\n")
@@ -576,6 +624,9 @@ func (g *interfaceGenerator) emitMarshallableSliceForStruct(st *ast.StructType, 
 	g.emit("func MarshalUnsafe%s(src []%s, dst []byte) []byte {\n", slice.ident, g.typeName())
 	g.inIndent(func() {
 		g.emit("count := len(src)\n")
+		if g.strict {
+			g.emit("_ = dst[(*%s)(nil).SizeBytes()*count:]\n", g.typeName())
+		}
 		g.emit("if count == 0 {\n")
 		g.inIndent(func() {
 			g.emit("return dst\n")
@@ -614,6 +665,9 @@ func (g *interfaceGenerator) emitMarshallableSliceForStruct(st *ast.StructType, 
 	g.emit("func UnmarshalUnsafe%s(dst []%s, src []byte) []byte {\n", slice.ident, g.typeName())
 	g.inIndent(func() {
 		g.emit("count := len(dst)\n")
+		if g.strict {
+			g.emit("_ = src[(*%s)(nil).SizeBytes()*count:]\n", g.typeName())
+		}
 		g.emit("if count == 0 {\n")
 		g.inIndent(func() {
 			g.emit("return src\n")

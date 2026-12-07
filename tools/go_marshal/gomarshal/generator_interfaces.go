@@ -46,6 +46,9 @@ type interfaceGenerator struct {
 	// as records fields in t that are potentially not packed. The key is the
 	// accessor for the field.
 	as map[string]struct{}
+
+	// strict requires full-length buffers and zeroed padding.
+	strict bool
 }
 
 // typeName returns the name of the type this g represents.

@@ -222,6 +222,7 @@ type marshallableType struct {
 	recv       string
 	dynamic    bool
 	boundCheck bool
+	strict     bool
 }
 
 func newMarshallableType(fset *token.FileSet, tagLine *ast.Comment, spec *ast.TypeSpec) *marshallableType {
@@ -261,6 +262,9 @@ func newMarshallableType(fset *token.FileSet, tagLine *ast.Comment, spec *ast.Ty
 			continue
 		} else if tag == "boundCheck" {
 			mt.boundCheck = true
+			continue
+		} else if tag == "strict" {
+			mt.strict = true
 			continue
 		}
 
@@ -391,6 +395,21 @@ func (g *Generator) collectImports(a *ast.File, f *token.FileSet) map[string]imp
 
 func (g *Generator) generateOne(t *marshallableType, fset *token.FileSet) *interfaceGenerator {
 	i := newInterfaceGenerator(t.spec, t.recv, fset)
+	if t.strict {
+		switch t.spec.Type.(type) {
+		case *ast.StructType:
+			if t.dynamic {
+				i.abortAt(t.spec.Pos(), "strict marshalling does not support dynamic types")
+			}
+		case *ast.Ident:
+			if t.dynamic || t.slice != nil {
+				i.abortAt(t.spec.Pos(), "strict scalar marshalling requires a statically sized type without slice helpers")
+			}
+		default:
+			i.abortAt(t.spec.Pos(), "strict marshalling requires a statically sized struct or scalar")
+		}
+		i.strict = true
+	}
 	if t.dynamic {
 		if t.slice != nil {
 			abortAt(fset.Position(t.slice.comment.Slash), "Slice API is not supported for dynamic types because it assumes that each slice element is statically sized.")
