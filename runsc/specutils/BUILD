@@ -26,6 +26,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
         "//pkg/cleanup",
+        "//pkg/fsutil",
         "//pkg/log",
         "//pkg/rdma",
         "//pkg/sentry/devices/nvproxy/nvconf",
@@ -46,6 +47,7 @@ go_test(
     size = "small",
     srcs = [
         "gofer_conf_test.go",
+        "mountpoint_unsafe_test.go",
         "regular_file_test.go",
         "specutils_test.go",
     ],

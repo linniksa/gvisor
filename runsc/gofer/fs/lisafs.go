@@ -334,15 +334,20 @@ func (fd *controlFDLisa) getParentFD() (int, string, error) {
 		log.Warningf("getParentFD() call on the root")
 		return -1, "", unix.EINVAL
 	}
+	return openParentNoSymlinks(filePath)
+}
+
+// openParentNoSymlinks opens the parent path without following any symlinks.
+// O_PATH can return the symlink itself when it is the last parent component.
+func openParentNoSymlinks(filePath string) (int, string, error) {
 	// As a defense-in-depth measure, do not follow symlinks in the parent's path
 	// to prevent attackers from redirecting the parent to a different location.
 	// Unlike openat(2), openat2(2) fails with EINVAL when O_PATH is combined
 	// with flags other than O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW, so
-	// openFlags (which has O_NOCTTY) can't be used here.
-	parent, err := unix.Openat2(unix.AT_FDCWD, path.Dir(filePath), &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-		Resolve: unix.RESOLVE_NO_SYMLINKS,
-	})
+	// openFlags (which has O_NOCTTY) can't be used here. If openat2(2) is
+	// unavailable, OpenNoSymlinks walks the path with openat(2), newfstatat(2)
+	// and close(2), which the gofer seccomp filters allow.
+	parent, err := fsutil.OpenNoSymlinks(path.Dir(filePath), unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	return parent, path.Base(filePath), err
 }
 

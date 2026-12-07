@@ -204,6 +204,10 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	var umounter *os.File
 	spawnUnmounter := g.setUpRoot && willReexec && !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot
 	if g.setUpRoot {
+		// The gofer installs its own seccomp filters only after rootfs setup.
+		// Log any filters inherited from the container runtime, which can
+		// reject newer syscalls with ENOSYS during the setup.
+		log.Infof("Gofer before rootfs setup: %s", specutils.SeccompStatus())
 		// The /proc unmounter binary must be opened before SetupRootFS pivots
 		// away from the host filesystem.
 		if spawnUnmounter {

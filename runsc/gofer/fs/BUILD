@@ -50,3 +50,16 @@ go_test(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
+
+go_test(
+    name = "lisafs_parent_test",
+    size = "small",
+    srcs = [
+        "lisafs_parent_unsafe_test.go",
+    ],
+    embed = [":fs"],
+    deps = [
+        "//runsc/gofer/fs/filter",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)

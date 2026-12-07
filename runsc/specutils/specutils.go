@@ -38,6 +38,7 @@ import (
 	"github.com/opencontainers/runtime-spec/specs-go/features"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/runsc/config"
@@ -1024,26 +1025,16 @@ func SafeSetupAndMount(src, dst, typ string, flags uint32, procPath string) erro
 // CreateMountPointFile creates an empty regular file at dst for a file mount
 // point. It does nothing if dst already exists, including as a symlink or
 // another file type: the caller must verify dst before it mounts on it. It
-// never follows symlinks in any path component of dst.
+// never follows symlinks in any path component of dst, which must be an
+// absolute and clean path.
+//
+// It uses openat2(2) with RESOLVE_NO_SYMLINKS, or an equivalent openat(2)
+// walk where openat2(2) fails with ENOSYS (see fsutil.OpenNoSymlinks).
 func CreateMountPointFile(dst string) error {
-	how := &unix.OpenHow{
-		// O_CREAT|O_EXCL refuses to follow a symlink at the final path component
-		// and returns EEXIST for any existing path without opening it.
-		// RESOLVE_NO_SYMLINKS also rejects symlinks in parent components.
-		Flags:   unix.O_RDONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_NOCTTY | unix.O_CLOEXEC,
-		Mode:    0644,
-		Resolve: unix.RESOLVE_NO_SYMLINKS,
-	}
-	var (
-		fd  int
-		err error
-	)
-	for {
-		fd, err = unix.Openat2(unix.AT_FDCWD, dst, how)
-		if err != unix.EINTR {
-			break
-		}
-	}
+	// O_CREAT|O_EXCL refuses to follow a symlink at the final path component
+	// and returns EEXIST for any existing path without opening it.
+	// OpenNoSymlinks also rejects symlinks in parent components.
+	fd, err := fsutil.OpenNoSymlinks(dst, unix.O_RDONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0644)
 	if err != nil {
 		if err == unix.EEXIST {
 			return nil
@@ -1054,6 +1045,33 @@ func CreateMountPointFile(dst string) error {
 		return fmt.Errorf("closing mount point %q: %w", dst, err)
 	}
 	return nil
+}
+
+// SeccompStatus describes the kernel release and the seccomp state of the
+// current process from /proc/self/status, for diagnostics. A seccomp filter
+// inherited from the container runtime can make syscalls that the kernel
+// implements fail with ENOSYS.
+func SeccompStatus() string {
+	var parts []string
+	var uts unix.Utsname
+	if err := unix.Uname(&uts); err == nil {
+		parts = append(parts, "kernel="+unix.ByteSliceToString(uts.Release[:]))
+	}
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return strings.Join(append(parts, fmt.Sprintf("status: %v", err)), " ")
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "NoNewPrivs", "Seccomp", "Seccomp_filters":
+			parts = append(parts, key+"="+strings.TrimSpace(value))
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 // ErrSymlinkMount is returned by SafeMount when the mount destination is found
