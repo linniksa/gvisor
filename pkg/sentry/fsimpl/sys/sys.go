@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/amdproxy/amdconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -70,6 +72,12 @@ type InternalData struct {
 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
 	// unit testing.
 	TestSysfsPathPrefix string
+	// AMDSysfs, when non-nil, is the host AMD GPU settings snapshot from
+	// which /sys/devices/virtual/kfd/kfd, /sys/class/kfd, /sys/class/drm,
+	// /sys/devices/pci..., /sys/bus/pci and /sys/dev/char are constructed.
+	AMDSysfs *amdconf.HostSettings
+	// AMDKFDMajor is the dynamic char-device major registered for /dev/kfd.
+	AMDKFDMajor uint32
 }
 
 // filesystem implements vfs.FilesystemImpl.
@@ -80,6 +88,9 @@ type filesystem struct {
 
 	devMinor            uint32
 	enableTPUProxyPaths bool
+	// hasAMDSysfs is true if the filesystem was built with an AMD GPU sysfs
+	// snapshot (InternalData.AMDSysfs), which cannot be checkpointed.
+	hasAMDSysfs         bool
 	testSysfsPathPrefix string
 	// productName is the value of devices/virtual/dmi/id/product_name. If
 	// empty, the DMI directories are not created.
@@ -135,6 +146,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		"power_supply": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 	}
 	devicesSub := map[string]kernfs.Inode{} // /sys/devices
+	virtualSub := map[string]kernfs.Inode{} // /sys/devices/virtual
+	devChar := map[string]kernfs.Inode{}    // /sys/dev/char
+	moduleSub := map[string]kernfs.Inode{}  // /sys/module
 	systemSub := map[string]kernfs.Inode{   // /sys/devices/system
 		"cpu":  cpuDir(ctx, fs, creds),
 		"node": fs.buildNUMATopology(ctx, creds, k.ApplicationCores()),
@@ -144,9 +158,14 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	pciDevices := make(map[string]kernfs.Inode) // /sys/bus/pci/devices
 	pciDrivers := make(map[string]kernfs.Inode) // /sys/bus/pci/drivers
 	kernelSub := kernelDir(ctx, fs, creds)      // /sys/kernel
+	var idata *InternalData
 	if opts.InternalData != nil {
-		idata := opts.InternalData.(*InternalData)
+		idata = opts.InternalData.(*InternalData)
 		fs.productName = idata.ProductName
+		fs.hasAMDSysfs = idata.AMDSysfs != nil
+	}
+	fs.addDMIDirs(ctx, creds, classSub, virtualSub)
+	if idata != nil {
 		if idata.EnableTPUProxyPaths {
 			fs.enableTPUProxyPaths = true
 			fs.testSysfsPathPrefix = idata.TestSysfsPathPrefix
@@ -188,32 +207,14 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 			kernelSub["iommu_groups"] = fs.newDir(ctx, creds, defaultSysDirMode, iommuGroups)
 		}
-		if idata.RDMASysfs != nil {
-			rdmaDirs, err := fs.newRDMASysfs(ctx, creds, idata.RDMASysfs)
-			if err != nil {
+		if idata.RDMASysfs != nil || idata.AMDSysfs != nil {
+			if err := fs.addSnapshotSysfs(ctx, creds, idata, devicesSub, virtualSub, classSub, devChar, pciDevices, pciDrivers, moduleSub); err != nil {
 				return nil, nil, err
 			}
-			for name, sub := range rdmaDirs.devices {
-				// The TPU-proxy devices and the RDMA ConnectX devices come from
-				// two different accelerator stacks and aren't exposed to the
-				// same sandbox today, so a shared /sys/devices root complex
-				// shouldn't occur. Deep-merging two sealed kernfs subtrees
-				// isn't supported, so reject an overlap.
-				if _, ok := devicesSub[name]; ok {
-					return nil, nil, fmt.Errorf("TPU proxy and RDMA sysfs both populate /sys/devices/%s", name)
-				}
-				devicesSub[name] = sub
-			}
-			for name, sub := range rdmaDirs.class {
-				classSub[name] = sub
-			}
-			for name, sub := range rdmaDirs.busPCIDevices {
-				pciDevices[name] = sub
-			}
-			for name, sub := range rdmaDirs.busPCIDrivers {
-				pciDrivers[name] = sub
-			}
 		}
+	}
+	if len(virtualSub) > 0 {
+		devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, virtualSub)
 	}
 	if len(pciDevices) > 0 || len(pciDrivers) > 0 {
 		pciSub := map[string]kernfs.Inode{}
@@ -227,20 +228,19 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
-	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
 	root := fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 		"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 		"bus":   fs.newDir(ctx, creds, defaultSysDirMode, busSub),
 		"class": fs.newDir(ctx, creds, defaultSysDirMode, classSub),
 		"dev": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 			"block": fs.newDir(ctx, creds, defaultSysDirMode, nil),
-			"char":  fs.newDir(ctx, creds, defaultSysDirMode, nil),
+			"char":  fs.newDir(ctx, creds, defaultSysDirMode, devChar),
 		}),
 		"devices":  fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),
 		"firmware": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 		"fs":       fs.newDir(ctx, creds, defaultSysDirMode, fsDirChildren),
 		"kernel":   fs.newDir(ctx, creds, defaultSysDirMode, kernelSub),
-		"module":   fs.newDir(ctx, creds, defaultSysDirMode, nil),
+		"module":   fs.newDir(ctx, creds, defaultSysDirMode, moduleSub),
 		"power":    fs.newDir(ctx, creds, defaultSysDirMode, nil),
 	})
 	fs.root = root.(*dir)
@@ -249,9 +249,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	return fs.VFSFilesystem(), rootD.VFSDentry(), nil
 }
 
-// addDMIDirs adds the DMI entries to classSub (/sys/class) and devicesSub
-// (/sys/devices) if fs.productName is set.
-func (fs *filesystem) addDMIDirs(ctx context.Context, creds *auth.Credentials, classSub, devicesSub map[string]kernfs.Inode) {
+// addDMIDirs adds the DMI entries to classSub (/sys/class) and virtualSub
+// (/sys/devices/virtual) if fs.productName is set.
+func (fs *filesystem) addDMIDirs(ctx context.Context, creds *auth.Credentials, classSub, virtualSub map[string]kernfs.Inode) {
 	if len(fs.productName) == 0 {
 		return
 	}
@@ -259,13 +259,83 @@ func (fs *filesystem) addDMIDirs(ctx context.Context, creds *auth.Credentials, c
 	classSub["dmi"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 		"id": kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../devices/virtual/dmi/id"),
 	})
-	devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"dmi": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-			"id": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-				"product_name": fs.newStaticFile(ctx, creds, defaultSysMode, fs.productName+"\n"),
-			}),
+	virtualSub["dmi"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+		"id": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+			"product_name": fs.newStaticFile(ctx, creds, defaultSysMode, fs.productName+"\n"),
 		}),
 	})
+}
+
+// addSnapshotSysfs builds the RDMA and AMD GPU sysfs hierarchies from
+// idata.RDMASysfs and idata.AMDSysfs (either of which may be nil) and adds
+// them to the given /sys directories.
+//
+// Both sources populate a single sysDirTree, so that directories that they
+// both describe (e.g. a PCI root complex or bridge above both an RDMA NIC and
+// an AMD GPU) are merged before being sealed into kernfs inodes; conflicting
+// descriptions are rejected. The merged tree is then grafted into the /sys
+// directories populated by the other sources (DMI, TPU proxy, ...), which
+// fails if both populate the same entry, since sealed kernfs subtrees cannot
+// be merged.
+func (fs *filesystem) addSnapshotSysfs(ctx context.Context, creds *auth.Credentials, idata *InternalData, devicesSub, virtualSub, classSub, devChar, pciDevices, pciDrivers, moduleSub map[string]kernfs.Inode) error {
+	cores := kernel.KernelFromContext(ctx).ApplicationCores()
+	tree := newSysDirTree()
+	if idata.RDMASysfs != nil {
+		if err := populateRDMASysfs(tree, idata.RDMASysfs, cores); err != nil {
+			return fmt.Errorf("building RDMA sysfs: %w", err)
+		}
+	}
+	if idata.AMDSysfs != nil {
+		if err := populateAMDSysfs(tree, idata.AMDSysfs, idata.AMDKFDMajor, cores); err != nil {
+			return fmt.Errorf("building AMD GPU sysfs: %w", err)
+		}
+	}
+	// Snapshot sources may only populate the directories grafted below
+	// (anything else would be silently dropped), and not
+	// /sys/devices/system, which is populated separately.
+	for _, c := range []struct {
+		dir     string
+		allowed []string
+	}{
+		{"", []string{"bus", "class", "dev", "devices", "module"}},
+		{"bus", []string{"pci"}},
+		{"bus/pci", []string{"devices", "drivers"}},
+		{"dev", []string{"char"}},
+	} {
+		d := tree.lookup(c.dir)
+		if d == nil {
+			continue
+		}
+		for _, name := range d.entryNames() {
+			if !slices.Contains(c.allowed, name) {
+				return fmt.Errorf("snapshot sysfs populates unsupported entry /sys/%s", path.Join(c.dir, name))
+			}
+		}
+	}
+	if tree.lookup("devices/system") != nil {
+		return fmt.Errorf("snapshot sysfs populates /sys/devices/system")
+	}
+	for _, g := range []struct {
+		relPath string
+		// skip is an entry of relPath that is grafted separately.
+		skip string
+		dst  map[string]kernfs.Inode
+	}{
+		// /sys/devices/virtual is shared with other virtual devices (e.g.
+		// dmi), and /sys/devices/system is populated separately.
+		{"devices", "virtual", devicesSub},
+		{"devices/virtual", "", virtualSub},
+		{"class", "", classSub},
+		{"dev/char", "", devChar},
+		{"bus/pci/devices", "", pciDevices},
+		{"bus/pci/drivers", "", pciDrivers},
+		{"module", "", moduleSub},
+	} {
+		if err := fs.graftSysTree(ctx, creds, tree, g.relPath, g.skip, g.dst); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // cpuDir returns the inode for /sys/devices/system/cpu.

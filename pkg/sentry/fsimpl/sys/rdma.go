@@ -21,13 +21,8 @@ import (
 	"strconv"
 	"strings"
 
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/bitmap"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/rdma"
-	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
 
 // This file builds the RDMA sysfs surface from a rdma.Snapshot.
@@ -50,66 +45,21 @@ import (
 // paired netdev's netns or addresses change) is served by reading host sysfs
 // at access time; those host paths are bind-mounted into the sandbox's chroot.
 
-// rdmaSysfsDirs is the output of newRDMASysfs: subtrees for GetFilesystem
-// to graft into the overall /sys hierarchy.
-type rdmaSysfsDirs struct {
-	// devices maps the pciXXXX:YY root-complex names to their subtrees,
-	// to be added under /sys/devices.
-	devices map[string]kernfs.Inode
-	// class maps class-directory names (infiniband, infiniband_verbs,
-	// net, pci_bus) to symlink-farm directories for /sys/class.
-	class map[string]kernfs.Inode
-	// busPCIDevices contains the /sys/bus/pci/devices symlinks.
-	busPCIDevices map[string]kernfs.Inode
-	// busPCIDrivers maps a kernel driver name to its
-	// /sys/bus/pci/drivers/<driver> directory of bound-device back-symlinks.
-	busPCIDrivers map[string]kernfs.Inode
-}
+// populateRDMASysfs adds the RDMA sysfs hierarchy described by snap to root,
+// which is rooted at /sys and may be shared with other snapshot-based sources
+// (see sysDirTree). cores is the number of application CPUs.
+//
+// Entries that describe a PCI function or bridge (its attributes, its
+// subsystem and driver links, and its /sys/bus/pci entries) may also be
+// described identically by another source, e.g. the AMD GPU sysfs for a GPU
+// that NCCL needs to locate; every other entry is exclusive to RDMA.
+func populateRDMASysfs(root *sysDirTree, snap *rdma.Snapshot, cores uint) error {
+	// Entries shared with other PCI sources, and entries exclusive to RDMA.
+	const shared, exclusive = true, false
 
-// rdmaDirTree is the intermediate mutable representation, keyed by entry name.
-type rdmaDirTree struct {
-	children  map[string]*rdmaDirTree
-	files     map[string]string // static file contents
-	hostFiles map[string]string // file name -> host path read at access time
-	errFiles  map[string]int32  // file name -> errno every read fails with
-	symlinks  map[string]string // link name -> relative target
-}
-
-func newRDMADirTree() *rdmaDirTree {
-	return &rdmaDirTree{
-		children:  map[string]*rdmaDirTree{},
-		files:     map[string]string{},
-		hostFiles: map[string]string{},
-		errFiles:  map[string]int32{},
-		symlinks:  map[string]string{},
+	if len(snap.PCINodes) == 0 && len(snap.Devices) == 0 {
+		return fmt.Errorf("RDMA snapshot contains no devices/ paths")
 	}
-}
-
-// get returns the subtree at relPath (slash-separated), creating
-// intermediate directories.
-func (t *rdmaDirTree) get(relPath string) *rdmaDirTree {
-	cur := t
-	for _, part := range strings.Split(relPath, "/") {
-		if part == "" {
-			continue
-		}
-		next, ok := cur.children[part]
-		if !ok {
-			next = newRDMADirTree()
-			cur.children[part] = next
-		}
-		cur = next
-	}
-	return cur
-}
-
-// newRDMASysfs builds the RDMA sysfs subtrees from snap.
-func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials, snap *rdma.Snapshot) (*rdmaSysfsDirs, error) {
-	root := newRDMADirTree()
-	classIB := map[string]string{}     // ibdev -> symlink target
-	classUverbs := map[string]string{} // uverbsN -> symlink target
-	classNet := map[string]string{}    // netdev -> symlink target
-	classPCIBus := map[string]string{} // bus ("0000:0c") -> symlink target
 
 	// driverByLeaf maps a leaf PCI function path to its kernel driver name
 	// (from the DRIVER= line of the leaf's uevent). Used to synthesize the
@@ -129,7 +79,6 @@ func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials,
 			}
 		}
 	}
-	classPCIDrivers := map[string][]string{} // driver -> leaf PCI paths bound to it
 
 	// 1. The canonical PCI hierarchy with per-level static attributes, plus
 	// the "subsystem" symlink every PCI device carries. NCCL and other
@@ -138,16 +87,19 @@ func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials,
 	// device" and topology discovery aborts. The link points into our own
 	// synthesized /sys/bus/pci, so it is not a host escape hatch. The
 	// bus/<bus> entry each device sits on is created for pci_bus below.
-	cores := kernel.KernelFromContext(ctx).ApplicationCores()
 	hostNodes := hostCPUNodes(snap.NUMA)
 	for _, n := range snap.PCINodes {
 		if err := checkRelPath(n.Path); err != nil {
-			return nil, err
+			return err
 		}
-		d := root.get(n.Path)
+		d, err := root.getDir(n.Path)
+		if err != nil {
+			return err
+		}
+		attrs := map[string]string{}
 		for name, val := range n.Attrs {
 			if rdma.SafeName(name) {
-				d.files[name] = val
+				attrs[name] = val
 			}
 		}
 		// CPU-affinity attributes (from pciAttrNames) need to be rewritten.
@@ -158,43 +110,85 @@ func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials,
 		// CPUs, so topology tools such as hwloc still group devices by host
 		// node.
 		first, end := uint(0), cores
-		if v, ok := d.files["numa_node"]; ok && strings.TrimSpace(v) != "-1" {
+		if v, ok := attrs["numa_node"]; ok && strings.TrimSpace(v) != "-1" {
 			first, end = localCPUs(v, hostNodes, cores)
-			d.files["numa_node"] = "0\n"
+			attrs["numa_node"] = "0\n"
 		}
-		if _, ok := d.files["local_cpus"]; ok {
-			d.files["local_cpus"] = cpuMask(first, end, cores) + "\n"
+		if _, ok := attrs["local_cpus"]; ok {
+			attrs["local_cpus"] = cpuMask(first, end, cores) + "\n"
 		}
-		if _, ok := d.files["local_cpulist"]; ok {
-			d.files["local_cpulist"] = cpuListString(first, end)
+		if _, ok := attrs["local_cpulist"]; ok {
+			attrs["local_cpulist"] = cpuListString(first, end)
 		}
 		// Raw PCI config space (binary). hwloc reads it to rebuild the PCI
 		// bridge hierarchy; without it aws-ofi-nccl's NCCL topology write fails.
 		if n.Config != nil {
-			d.files["config"] = string(n.Config)
+			attrs["config"] = string(n.Config)
+		}
+		for name, val := range attrs {
+			if err := d.addFile(name, val, shared); err != nil {
+				return fmt.Errorf("RDMA PCI node %q: %w", n.Path, err)
+			}
 		}
 		// Root complexes (pciXXXX:YY) carry no subsystem link and sit on
 		// no parent bus; only function directories (BDFs) do.
-		if rdma.IsBDF(path.Base(n.Path)) {
-			// depth of n.Path below /sys == number of "../" to reach /sys.
-			depth := strings.Count(n.Path, "/") + 1
-			d.symlinks["subsystem"] = strings.Repeat("../", depth) + "bus/pci"
-			if drv, ok := driverByLeaf[n.Path]; ok {
-				d.symlinks["driver"] = strings.Repeat("../", depth) + "bus/pci/drivers/" + drv
-				classPCIDrivers[drv] = append(classPCIDrivers[drv], n.Path)
+		if !rdma.IsBDF(path.Base(n.Path)) {
+			continue
+		}
+		// depth of n.Path below /sys == number of "../" to reach /sys.
+		depth := strings.Count(n.Path, "/") + 1
+		if err := d.addSymlink("subsystem", strings.Repeat("../", depth)+"bus/pci", shared); err != nil {
+			return fmt.Errorf("RDMA PCI node %q: %w", n.Path, err)
+		}
+		if drv, ok := driverByLeaf[n.Path]; ok {
+			if err := d.addSymlink("driver", strings.Repeat("../", depth)+"bus/pci/drivers/"+drv, shared); err != nil {
+				return fmt.Errorf("RDMA PCI node %q: %w", n.Path, err)
 			}
-			fs.addPCIBus(root, n.Path, classPCIBus)
+			// /sys/bus/pci/drivers/<driver>/<bdf> back-symlinks (the
+			// inverse of the device/driver link). libfabric's EFA provider
+			// realpath's the driver dir to confirm the bound driver during
+			// discovery.
+			drvDir, err := root.getDir("bus/pci/drivers/" + drv)
+			if err != nil {
+				return err
+			}
+			if err := drvDir.addSymlink(path.Base(n.Path), "../../../../"+n.Path, shared); err != nil {
+				return err
+			}
+		}
+		if err := addPCIBus(root, n.Path); err != nil {
+			return err
+		}
+		busDevices, err := root.getDir("bus/pci/devices")
+		if err != nil {
+			return err
+		}
+		if err := busDevices.addSymlink(path.Base(n.Path), "../../../"+n.Path, shared); err != nil {
+			return err
 		}
 	}
 
 	// 2. Per-device class subtrees under their PCI leaves.
+	classIB, err := root.getDir("class/infiniband")
+	if err != nil {
+		return err
+	}
+	classUverbs, err := root.getDir("class/infiniband_verbs")
+	if err != nil {
+		return err
+	}
+	if snap.VerbsABIVersion != "" {
+		if err := classUverbs.addFile("abi_version", snap.VerbsABIVersion, exclusive); err != nil {
+			return err
+		}
+	}
 	for i := range snap.Devices {
 		dev := &snap.Devices[i]
 		if err := checkRelPath(dev.LeafPCI); err != nil {
-			return nil, err
+			return err
 		}
 		if !rdma.SafeName(dev.IBDev) || !rdma.SafeName(dev.Uverbs) {
-			return nil, fmt.Errorf("unsafe RDMA device names %q/%q", dev.IBDev, dev.Uverbs)
+			return fmt.Errorf("unsafe RDMA device names %q/%q", dev.IBDev, dev.Uverbs)
 		}
 		// From <leaf>/<classdir>/<name>, the PCI function directory is
 		// three levels up plus its own name.
@@ -202,160 +196,177 @@ func (fs *filesystem) newRDMASysfs(ctx context.Context, creds *auth.Credentials,
 
 		// infiniband/<ibdev>/
 		ibRel := dev.LeafPCI + "/infiniband/" + dev.IBDev
-		ib := root.get(ibRel)
+		if root.lookup(ibRel) != nil {
+			return fmt.Errorf("duplicate RDMA device %q", ibRel)
+		}
+		ib, err := root.getDir(ibRel)
+		if err != nil {
+			return err
+		}
 		for name, val := range dev.IBAttrs {
 			if rdma.SafeName(name) {
-				ib.files[name] = val
+				if err := ib.addFile(name, val, exclusive); err != nil {
+					return fmt.Errorf("RDMA device %q: %w", dev.IBDev, err)
+				}
 			}
 		}
-		ib.symlinks["device"] = deviceLink
-		fs.addPorts(ib, dev)
-		classIB[dev.IBDev] = "../../" + ibRel
+		if err := ib.addSymlink("device", deviceLink, exclusive); err != nil {
+			return fmt.Errorf("RDMA device %q: %w", dev.IBDev, err)
+		}
+		if err := addPorts(ib, dev); err != nil {
+			return fmt.Errorf("RDMA device %q: %w", dev.IBDev, err)
+		}
+		if err := classIB.addSymlink(dev.IBDev, "../../"+ibRel, exclusive); err != nil {
+			return err
+		}
 
 		// infiniband_verbs/<uverbsN>/
 		uvRel := dev.LeafPCI + "/infiniband_verbs/" + dev.Uverbs
-		uv := root.get(uvRel)
+		if root.lookup(uvRel) != nil {
+			return fmt.Errorf("duplicate RDMA uverbs device %q", uvRel)
+		}
+		uv, err := root.getDir(uvRel)
+		if err != nil {
+			return err
+		}
 		// IBDev is the trimmed device name (it is also a path component); the
 		// sysfs "ibdev" file holds that name followed by a newline. dev and
 		// abi_version were snapshotted verbatim, so they already carry the
 		// host's trailing newline.
-		uv.files["ibdev"] = dev.IBDev + "\n"
-		uv.files["abi_version"] = dev.ABIVersion
+		//
 		// The RDMA proxy registers the uverbs device at the host's fixed
-		// IB uverbs major (IB_UVERBS_MAJOR), so this host "major:minor"
-		// already matches the guest /dev/infiniband node and needs no rewrite.
-		uv.files["dev"] = dev.Dev
-		uv.symlinks["device"] = deviceLink
-		classUverbs[dev.Uverbs] = "../../" + uvRel
+		// IB uverbs major (IB_UVERBS_MAJOR), so the host "major:minor" in
+		// dev already matches the guest /dev/infiniband node and needs no
+		// rewrite.
+		for _, f := range []struct{ name, val string }{
+			{"ibdev", dev.IBDev + "\n"},
+			{"abi_version", dev.ABIVersion},
+			{"dev", dev.Dev},
+		} {
+			if err := uv.addFile(f.name, f.val, exclusive); err != nil {
+				return fmt.Errorf("RDMA uverbs device %q: %w", dev.Uverbs, err)
+			}
+		}
+		if err := uv.addSymlink("device", deviceLink, exclusive); err != nil {
+			return fmt.Errorf("RDMA uverbs device %q: %w", dev.Uverbs, err)
+		}
+		if err := classUverbs.addSymlink(dev.Uverbs, "../../"+uvRel, exclusive); err != nil {
+			return err
+		}
 
-		// net/<name>/
+		// net/<name>/. A netdev belongs to the PCI function rather than to
+		// the IB device, so several IB devices of the same function (e.g.
+		// the ports of a multi-port HCA) may list it identically.
 		for _, nd := range dev.NetDevs {
 			if !rdma.SafeName(nd.Name) {
 				continue
 			}
 			netRel := dev.LeafPCI + "/net/" + nd.Name
-			nt := root.get(netRel)
+			nt, err := root.getDir(netRel)
+			if err != nil {
+				return err
+			}
 			for name, val := range nd.Attrs {
 				if rdma.SafeName(name) {
-					nt.files[name] = val
+					if err := nt.addFile(name, val, shared); err != nil {
+						return fmt.Errorf("RDMA netdev %q: %w", nd.Name, err)
+					}
 				}
 			}
 			for name, errno := range nd.ErrAttrs {
 				if rdma.SafeName(name) && errno > 0 {
-					nt.errFiles[name] = errno
+					if err := nt.addErrFile(name, errno, shared); err != nil {
+						return fmt.Errorf("RDMA netdev %q: %w", nd.Name, err)
+					}
 				}
 			}
-			nt.symlinks["device"] = deviceLink
-			classNet[nd.Name] = "../../" + netRel
+			if err := nt.addSymlink("device", deviceLink, shared); err != nil {
+				return fmt.Errorf("RDMA netdev %q: %w", nd.Name, err)
+			}
+			classNet, err := root.getDir("class/net")
+			if err != nil {
+				return err
+			}
+			if err := classNet.addSymlink(nd.Name, "../../"+netRel, shared); err != nil {
+				return err
+			}
 		}
 	}
 	// pci_bus and subsystem entries are created for every BDF node in the
 	// loop above; GPU leaves are already in snap.PCINodes, so they are
 	// covered without special handling here.
-
-	// 3. Convert the tree and assemble the outputs.
-	out := &rdmaSysfsDirs{
-		devices:       map[string]kernfs.Inode{},
-		class:         map[string]kernfs.Inode{},
-		busPCIDevices: map[string]kernfs.Inode{},
-		busPCIDrivers: map[string]kernfs.Inode{},
-	}
-	devicesTree, ok := root.children["devices"]
-	if !ok {
-		return nil, fmt.Errorf("RDMA snapshot contains no devices/ paths")
-	}
-	for name, sub := range devicesTree.children {
-		out.devices[name] = fs.buildRDMADir(ctx, creds, sub)
-	}
-
-	out.class["infiniband"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.symlinkFarm(ctx, creds, classIB))
-	uverbsEntries := fs.symlinkFarm(ctx, creds, classUverbs)
-	if snap.VerbsABIVersion != "" {
-		uverbsEntries["abi_version"] = fs.newStaticFile(ctx, creds, defaultSysMode, snap.VerbsABIVersion)
-	}
-	out.class["infiniband_verbs"] = fs.newDir(ctx, creds, defaultSysDirMode, uverbsEntries)
-	if len(classNet) > 0 {
-		out.class["net"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.symlinkFarm(ctx, creds, classNet))
-	}
-	if len(classPCIBus) > 0 {
-		out.class["pci_bus"] = fs.newDir(ctx, creds, defaultSysDirMode, fs.symlinkFarm(ctx, creds, classPCIBus))
-	}
-
-	for _, n := range snap.PCINodes {
-		base := path.Base(n.Path)
-		if rdma.IsBDF(base) {
-			out.busPCIDevices[base] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../../"+n.Path)
-		}
-	}
-
-	// /sys/bus/pci/drivers/<driver>/<bdf> back-symlinks (the inverse of the
-	// device/driver links added above). libfabric's EFA provider realpath's
-	// the driver dir to confirm the bound driver during discovery.
-	for drv, leaves := range classPCIDrivers {
-		entries := map[string]kernfs.Inode{}
-		for _, leaf := range leaves {
-			entries[path.Base(leaf)] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../../../"+leaf)
-		}
-		out.busPCIDrivers[drv] = fs.newDir(ctx, creds, defaultSysDirMode, entries)
-	}
-	return out, nil
+	return nil
 }
 
 // addPorts populates <ibdev>/ports/<n>/ with static attributes and
 // live host-backed files (GIDs, GID attributes, P_Keys, state, counters).
-func (fs *filesystem) addPorts(ib *rdmaDirTree, dev *rdma.Device) {
+func addPorts(ib *sysDirTree, dev *rdma.Device) error {
+	const exclusive = false
 	for num, port := range dev.Ports {
 		if !rdma.SafeName(num) {
 			continue
 		}
 		hostBase := path.Join("/sys/class/infiniband", dev.IBDev, "ports", num)
-		p := ib.get("ports/" + num)
+		p, err := ib.getDir("ports/" + num)
+		if err != nil {
+			return err
+		}
 		for name, val := range port.StaticAttrs {
 			if rdma.SafeName(name) {
-				p.files[name] = val
+				if err := p.addFile(name, val, exclusive); err != nil {
+					return fmt.Errorf("port %s: %w", num, err)
+				}
 			}
 		}
 		for _, name := range port.LiveAttrs {
 			if rdma.SafeName(name) {
-				p.hostFiles[name] = path.Join(hostBase, name)
+				if err := p.addHostFile(name, path.Join(hostBase, name), exclusive); err != nil {
+					return fmt.Errorf("port %s: %w", num, err)
+				}
 			}
 		}
-		gids := p.get("gids")
-		types := p.get("gid_attrs/types")
-		ndevs := p.get("gid_attrs/ndevs")
-		for _, idx := range port.GIDNames {
-			if !rdma.SafeName(idx) {
-				continue
-			}
-			gids.hostFiles[idx] = path.Join(hostBase, "gids", idx)
-			types.hostFiles[idx] = path.Join(hostBase, "gid_attrs/types", idx)
-			ndevs.hostFiles[idx] = path.Join(hostBase, "gid_attrs/ndevs", idx)
-		}
-		for _, idx := range port.PKeyNames {
-			if rdma.SafeName(idx) {
-				p.get("pkeys").hostFiles[idx] = path.Join(hostBase, "pkeys", idx)
+		// Every port has these directories, even if they are empty.
+		for _, dir := range []string{"gids", "gid_attrs/types", "gid_attrs/ndevs"} {
+			if _, err := p.getDir(dir); err != nil {
+				return fmt.Errorf("port %s: %w", num, err)
 			}
 		}
-		for _, name := range port.CounterNames {
-			if rdma.SafeName(name) {
-				p.get("counters").hostFiles[name] = path.Join(hostBase, "counters", name)
-			}
-		}
-		for _, name := range port.HWCounterNames {
-			if rdma.SafeName(name) {
-				p.get("hw_counters").hostFiles[name] = path.Join(hostBase, "hw_counters", name)
+		for _, c := range []struct {
+			dirs  []string
+			names []string
+		}{
+			{[]string{"gids", "gid_attrs/types", "gid_attrs/ndevs"}, port.GIDNames},
+			{[]string{"pkeys"}, port.PKeyNames},
+			{[]string{"counters"}, port.CounterNames},
+			{[]string{"hw_counters"}, port.HWCounterNames},
+		} {
+			for _, name := range c.names {
+				if !rdma.SafeName(name) {
+					continue
+				}
+				for _, dir := range c.dirs {
+					d, err := p.getDir(dir)
+					if err != nil {
+						return fmt.Errorf("port %s: %w", num, err)
+					}
+					if err := d.addHostFile(name, path.Join(hostBase, dir, name), exclusive); err != nil {
+						return fmt.Errorf("port %s: %w", num, err)
+					}
+				}
 			}
 		}
 	}
+	return nil
 }
 
 // addPCIBus creates <parent-of-leaf>/pci_bus/<bus> (the kernel places a
-// bus directory inside the bridge that creates the bus) and records the
-// /sys/class/pci_bus symlink. NCCL resolves GPU and NIC positions via
-// "/sys/class/pci_bus/<bus>/../../<bdf>".
+// bus directory inside the bridge that creates the bus) and the
+// /sys/class/pci_bus/<bus> symlink. NCCL resolves GPU and NIC positions via
+// "/sys/class/pci_bus/<bus>/../../<bdf>". Every function on a bus describes
+// the same entries.
 //
 // Precondition: rdma.IsBDF(path.Base(leaf)) == true
-func (fs *filesystem) addPCIBus(root *rdmaDirTree, leaf string, classPCIBus map[string]string) {
+func addPCIBus(root *sysDirTree, leaf string) error {
 	base := path.Base(leaf)
 	i := strings.LastIndex(base, ":")
 	if i < 0 {
@@ -363,8 +374,14 @@ func (fs *filesystem) addPCIBus(root *rdmaDirTree, leaf string, classPCIBus map[
 	}
 	bus := base[:i] // "0000:0c" of "0000:0c:00.0"
 	parent := path.Dir(leaf)
-	root.get(parent + "/pci_bus/" + bus)
-	classPCIBus[bus] = "../../" + parent + "/pci_bus/" + bus
+	if _, err := root.getDir(parent + "/pci_bus/" + bus); err != nil {
+		return err
+	}
+	classPCIBus, err := root.getDir("class/pci_bus")
+	if err != nil {
+		return err
+	}
+	return classPCIBus.addSymlink(bus, "../../"+parent+"/pci_bus/"+bus, true /* allowIdentical */)
 }
 
 // hostCPUNodes returns the host's NUMA nodes with CPUs in ascending order.
@@ -393,40 +410,6 @@ func localCPUs(numaNode string, hostNodes []uint32, cores uint) (first, end uint
 		return 0, cores
 	}
 	return uint(i) * cores / n, (uint(i) + 1) * cores / n
-}
-
-// buildRDMADir converts an rdmaDirTree into kernfs inodes.
-func (fs *filesystem) buildRDMADir(ctx context.Context, creds *auth.Credentials, t *rdmaDirTree) kernfs.Inode {
-	entries := map[string]kernfs.Inode{}
-	for name, val := range t.files {
-		entries[name] = fs.newStaticFile(ctx, creds, defaultSysMode, val)
-	}
-	for name, hostPath := range t.hostFiles {
-		// Read from host sysfs at file-read time via openat(-1, ...,
-		// O_RDONLY|O_NOFOLLOW) (sys.hostFile.Generate); the rdmaproxy seccomp
-		// filter allows that openat.
-		entries[name] = fs.newHostFile(ctx, creds, defaultSysMode, hostPath)
-	}
-	for name, errno := range t.errFiles {
-		entries[name] = fs.newErrorFile(ctx, creds, defaultSysMode, errno)
-	}
-	for name, target := range t.symlinks {
-		entries[name] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target)
-	}
-	for name, child := range t.children {
-		entries[name] = fs.buildRDMADir(ctx, creds, child)
-	}
-	return fs.newDir(ctx, creds, defaultSysDirMode, entries)
-}
-
-func (fs *filesystem) symlinkFarm(ctx context.Context, creds *auth.Credentials, targets map[string]string) map[string]kernfs.Inode {
-	entries := map[string]kernfs.Inode{}
-	for name, target := range targets {
-		if rdma.SafeName(name) {
-			entries[name] = kernfs.NewStaticSymlink(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), target)
-		}
-	}
-	return entries
 }
 
 // checkRelPath validates a snapshot-provided sysfs-relative path: rooted

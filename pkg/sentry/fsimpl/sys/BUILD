@@ -19,7 +19,9 @@ go_template_instance(
 go_library(
     name = "sys",
     srcs = [
+        "amdgpu.go",
         "dir_refs.go",
+        "dirtree.go",
         "kcov.go",
         "pci.go",
         "rdma.go",
@@ -30,6 +32,7 @@ go_library(
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
+        "//pkg/abi/amdgpu",
         "//pkg/abi/linux",
         "//pkg/abi/tpu",
         "//pkg/atomicbitops",
@@ -44,6 +47,7 @@ go_library(
         "//pkg/rdma",
         "//pkg/refs",
         "//pkg/sentry/arch",
+        "//pkg/sentry/devices/amdproxy/amdconf",
         "//pkg/sentry/fsimpl/host",
         "//pkg/sentry/fsimpl/kernfs",
         "//pkg/sentry/inet",
@@ -59,12 +63,26 @@ go_library(
 
 go_test(
     name = "sys_test",
-    srcs = ["sys_test.go"],
+    srcs = [
+        "amdgpu_test.go",
+        "sys_test.go",
+    ],
     embed = [":sys"],
     deps = [
+        "//pkg/abi/amdgpu",
+        "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/fspath",
+        "//pkg/rdma",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/devices/amdproxy/amdconf",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/vfs",
+        "//pkg/state",
+        "//pkg/usermem",
     ],
 )
 

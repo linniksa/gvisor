@@ -15,6 +15,7 @@
 package sys
 
 import (
+	"fmt"
 	"path"
 
 	"gvisor.dev/gvisor/pkg/context"
@@ -28,6 +29,11 @@ var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
+	// The AMD GPU topology is a snapshot of the host's GPUs, which the
+	// restore host may not have; CompleteRestore cannot rebuild it.
+	if fs.hasAMDSysfs {
+		return fmt.Errorf("checkpointing sysfs with AMD GPU topology is not supported")
+	}
 	// Cached dentries can be recreated on demand after restore, so
 	// do not save them.
 	fs.EvictCachedDentries(ctx)
@@ -46,6 +52,11 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// scratch.
 	if !fs.enableTPUProxyPaths {
 		return nil
+	}
+	// Rebuilding /sys/class, /sys/devices and /sys/bus below would drop
+	// the AMD GPU entries, which cannot be rebuilt from the restore host.
+	if fs.hasAMDSysfs {
+		return fmt.Errorf("restoring combined TPU proxy and AMD GPU sysfs topology is not supported")
 	}
 	creds := auth.CredentialsFromContext(ctx)
 
@@ -74,7 +85,11 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	}
 	busSub := make(map[string]kernfs.Inode)
 	kernelSub := kernelDir(ctx, fs, creds)
-	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
+	virtualSub := make(map[string]kernfs.Inode)
+	fs.addDMIDirs(ctx, creds, classSub, virtualSub)
+	if len(virtualSub) > 0 {
+		devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, virtualSub)
+	}
 
 	sysDevicesPath := path.Join(fs.testSysfsPathPrefix, sysDevicesMainPath)
 	iommuGroupsPath := path.Join(fs.testSysfsPathPrefix, iommuGroupSysPath)
