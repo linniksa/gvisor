@@ -178,7 +178,8 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 		bs = bs.Tail()
 		// Since fr was page-aligned, b should also be page-aligned. We do the
 		// lookup in our host page tables for this translation.
-		if precommit {
+		// Precommit must not read-touch uncached device MMIO, such as doorbell BARs.
+		if precommit && mt != hostarch.MemoryTypeUncached {
 			s := b.ToSlice()
 			pageSize := int(hostarch.PageSize)
 			for i := 0; i < len(s); i += pageSize {

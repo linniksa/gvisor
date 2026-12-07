@@ -101,6 +101,12 @@ func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
+// Direct reports whether OpenAt opens device files directly in the sentry
+// process (via a donated host directory FD) rather than over LISAFS.
+func (g *GoferClient) Direct() bool {
+	return g.hostFD >= 0
+}
+
 // OpenAt opens the device file at /dev/{relpath} on the gofer.
 func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) (int, error) {
 	flags &= unix.O_ACCMODE

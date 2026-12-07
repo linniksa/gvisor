@@ -30,8 +30,14 @@ import (
 // consistent with Linux's fs/anon_inodes.c:anon_inode_getfile(). References
 // are taken on the returned VirtualDentry.
 func (vfs *VirtualFilesystem) NewAnonVirtualDentry(name string) VirtualDentry {
+	return vfs.NewSizedAnonVirtualDentry(name, 0)
+}
+
+// NewSizedAnonVirtualDentry returns an anonymous dentry with immutable stat size.
+func (vfs *VirtualFilesystem) NewSizedAnonVirtualDentry(name string, size uint64) VirtualDentry {
 	d := anonDentry{
 		name: name,
+		size: size,
 	}
 	d.vfsd.Init(&d)
 	vfs.anonMount.IncRef()
@@ -90,6 +96,7 @@ type anonDentry struct {
 	vfsd Dentry
 
 	name string
+	size uint64
 
 	// Inotify watches for this dentry. Note that anonfs doesn't allow hardlinks
 	// and the dentry lifetime matches exactly with the file lifetime so it is
@@ -212,6 +219,7 @@ func (fs *anonFilesystem) StatAt(ctx context.Context, rp *ResolvingPath, opts St
 	if !rp.Done() || rp.MustBeDir() {
 		return linux.Statx{}, linuxerr.ENOTDIR
 	}
+	size := rp.Start().Impl().(*anonDentry).size
 	// See fs/anon_inodes.c:anon_inode_init() => fs/libfs.c:alloc_anon_inode().
 	return linux.Statx{
 		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS,
@@ -221,8 +229,8 @@ func (fs *anonFilesystem) StatAt(ctx context.Context, rp *ResolvingPath, opts St
 		GID:      uint32(anonFileGID),
 		Mode:     anonFileMode,
 		Ino:      1,
-		Size:     0,
-		Blocks:   0,
+		Size:     size,
+		Blocks:   size / 512,
 		DevMajor: linux.UNNAMED_MAJOR,
 		DevMinor: fs.devMinor,
 	}, nil
