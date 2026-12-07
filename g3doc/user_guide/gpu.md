@@ -18,8 +18,8 @@ sandbox and interact transparently with these devices.
 
 ## Environments
 
-The `runsc` flag `--nvproxy` must be specified to enable GPU support. gVisor
-supports GPUs in the following environments.
+The `runsc` flag `--nvproxy` enables the NVIDIA GPU proxy. The following
+environments support `nvproxy`.
 
 ### NVIDIA Container Runtime
 
@@ -236,7 +236,8 @@ then all allowed capabilities will be used.
 
 ### Supported Device Files {#device-files}
 
-gVisor only exposes `/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidia#`.
+`nvproxy` exposes the NVIDIA device files `/dev/nvidiactl`, `/dev/nvidia-uvm`
+and `/dev/nvidia#`.
 
 Some unsupported NVIDIA device files are:
 
